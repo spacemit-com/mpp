@@ -1,71 +1,345 @@
-#------------------------------------------------------------
-# @Copyright 2022-2023 SPACEMIT. All rights reserved.
-# @Use of this source code is governed by a BSD-style license
-# @that can be found in the LICENSE file.
-# @
-# @Author: David(qiang.fu@spacemit.com)
-# @Date: 2022-12-22 14:56:49
-# @LastEditTime: 2023-11-02 18:01:15
-# @Description: the cmake script of test.
-#------------------------------------------------------------
+# Test executables (SYS + VB + integration + multi-process)
+# Link libspacemit_mpp, including the shared logging implementation.
 
-include_directories(include)
-include_directories(${PROJECT_SOURCE_DIR}/include)
-include_directories(${PROJECT_SOURCE_DIR}/mpi/include)
-include_directories(${PROJECT_SOURCE_DIR}/al/include)
-include_directories(${PROJECT_SOURCE_DIR}/utils/include)
+set(MPP_TEST_COMMON_DEFS _GNU_SOURCE)
 
-set(SRC_LIST ./test_sys_vdec_venc_one_frame.c)
-add_executable(test_sys_vdec_venc_one_frame ${SRC_LIST})
-target_link_libraries(test_sys_vdec_venc_one_frame spacemit_mpp)
+function(mpp_add_test_executable name)
+    add_executable(${name} ${name}.c)
+    target_compile_definitions(${name} PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_link_libraries(${name} PRIVATE mpp)
+    target_include_directories(${name} PRIVATE ${MPP_INCLUDE_DIRS})
+    add_test(NAME ${name} COMMAND $<TARGET_FILE:${name}>)
+endfunction()
 
-set(SRC_LIST ./test_sys_venc_vdec_one_frame.c)
-add_executable(test_sys_venc_vdec_one_frame ${SRC_LIST})
-target_link_libraries(test_sys_venc_vdec_one_frame spacemit_mpp)
+mpp_add_test_executable(test_sys)
+mpp_add_test_executable(test_vb)
+mpp_add_test_executable(test_integration)
+mpp_add_test_executable(test_multiproc)
 
-set(SRC_LIST ./test_sys_vdec_venc_vdec_one_frame.c)
-add_executable(test_sys_vdec_venc_vdec_one_frame ${SRC_LIST})
-target_link_libraries(test_sys_vdec_venc_vdec_one_frame spacemit_mpp)
+# RTSP pipeline test (demux + mux, needs ffmpeg)
+add_executable(test_rtsp_pipeline test_rtsp_pipeline.c)
+target_compile_definitions(test_rtsp_pipeline PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_rtsp_pipeline PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_rtsp_pipeline PRIVATE mpp)
 
-set(SRC_LIST ./vi_file_vdec_vo_test.c)
-add_executable(vi_file_vdec_vo_test ${SRC_LIST})
-target_link_libraries(vi_file_vdec_vo_test spacemit_mpp)
+# RTSP pull test (demux only, needs ffmpeg/network source)
+add_executable(test_rtsp_pull test_rtsp_pull.c)
+target_compile_definitions(test_rtsp_pull PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_rtsp_pull PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_rtsp_pull PRIVATE mpp)
 
-set(SRC_LIST ./vi_file_vdec_venc_sync_userptr_vo_file_test.c)
-add_executable(vi_file_vdec_venc_sync_userptr_vo_file_test ${SRC_LIST})
-target_link_libraries(vi_file_vdec_venc_sync_userptr_vo_file_test spacemit_mpp)
+# RTSP pull + VDEC decode test
+add_executable(test_rtsp_vdec test_rtsp_vdec.c)
+target_compile_definitions(test_rtsp_vdec PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_rtsp_vdec PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_rtsp_vdec PRIVATE mpp)
 
-set(SRC_LIST ./vi_file_venc_sync_userptr_vo_file_test.c)
-add_executable(vi_file_venc_sync_userptr_vo_file_test ${SRC_LIST})
-target_link_libraries(vi_file_venc_sync_userptr_vo_file_test spacemit_mpp)
+# DEMUX file test (MP4/TS demuxing + bind to VDEC, save NV12 frames)
+add_executable(test_demux_file test_demux_file.c)
+target_compile_definitions(test_demux_file PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_demux_file PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_demux_file PRIVATE mpp)
 
-set(SRC_LIST ./vi_file_venc_setpara_sync_userptr_vo_file_test.c)
-add_executable(vi_file_venc_setpara_sync_userptr_vo_file_test ${SRC_LIST})
-target_link_libraries(vi_file_venc_setpara_sync_userptr_vo_file_test spacemit_mpp)
+# TS demuxer raw dump test - dumps H.264 ES output for offline verification
+add_executable(test_ts_dump test_ts_dump.c)
+target_compile_definitions(test_ts_dump PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_ts_dump PRIVATE ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/mpi/demux/container/ts)
+target_link_libraries(test_ts_dump PRIVATE mpp)
 
-set(SRC_LIST ./g2d_test.c)
-add_executable(g2d_test ${SRC_LIST})
-target_link_libraries(g2d_test spacemit_mpp)
+# Optional Matroska packet and seek regression test.
+if(DEMUX_BUILD_MKV)
+    add_executable(test_demux_mkv test_demux_mkv.c)
+    target_include_directories(test_demux_mkv PRIVATE ${MPP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/mpi/demux)
+    target_link_libraries(test_demux_mkv PRIVATE mpp mpp_demux_ffmpeg)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME test_demux_mkv
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_demux_mkv.py $<TARGET_FILE:test_demux_mkv>)
+        set_tests_properties(test_demux_mkv PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
+endif()
 
-set(SRC_LIST ./vi_v4l2_vo_test.c)
-add_executable(vi_v4l2_vo_test ${SRC_LIST})
-target_link_libraries(vi_v4l2_vo_test spacemit_mpp)
+# DEMUX seek regression test (low-level demux API)
+add_executable(test_demux_seek test_demux_seek.c)
+target_compile_definitions(test_demux_seek PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_demux_seek PRIVATE ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/mpi/demux)
+target_link_libraries(test_demux_seek PRIVATE mpp)
 
-set(SRC_LIST ./vi_file_mjpeg_decode_dmabuf_file_test.c)
-add_executable(vi_file_mjpeg_decode_dmabuf_file_test ${SRC_LIST})
-target_link_libraries(vi_file_mjpeg_decode_dmabuf_file_test spacemit_mpp)
+# Hardware-independent MP4 sample-reader allocation regression.
+add_executable(test_mp4_read_buffer test_mp4_read_buffer.c)
+target_compile_definitions(test_mp4_read_buffer PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_mp4_read_buffer PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_mp4_read_buffer PRIVATE mpp)
+add_test(NAME test_mp4_read_buffer COMMAND $<TARGET_FILE:test_mp4_read_buffer>)
 
-install(TARGETS vi_file_vdec_vo_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
-install(TARGETS vi_file_vdec_venc_sync_userptr_vo_file_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
-install(TARGETS vi_file_venc_sync_userptr_vo_file_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
-install(TARGETS vi_file_venc_setpara_sync_userptr_vo_file_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
-install(TARGETS g2d_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
-install(TARGETS vi_v4l2_vo_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
-install(TARGETS vi_file_mjpeg_decode_dmabuf_file_test RUNTIME
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/bin")
+# MUX shared Annex-B helpers regression test.
+add_executable(test_mux_common test_mux_common.c)
+target_compile_definitions(test_mux_common PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_mux_common PRIVATE ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/mpi/mux)
+target_link_libraries(test_mux_common PRIVATE mpp)
+add_test(NAME test_mux_common COMMAND $<TARGET_FILE:test_mux_common>)
+
+add_executable(test_mux_socket_disconnect
+    test_mux_socket_disconnect.c
+    ${CMAKE_SOURCE_DIR}/mpi/mux/mux_socket.c)
+target_compile_definitions(test_mux_socket_disconnect PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_mux_socket_disconnect PRIVATE
+    ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/mpi/mux)
+add_test(NAME test_mux_socket_disconnect COMMAND $<TARGET_FILE:test_mux_socket_disconnect>)
+
+add_executable(test_uvc test_uvc.c)
+target_compile_definitions(test_uvc PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_uvc PRIVATE mpp)
+target_include_directories(test_uvc PRIVATE ${MPP_INCLUDE_DIRS})
+add_test(NAME test_uvc COMMAND $<TARGET_FILE:test_uvc>)
+
+# UVC → VDEC → VENC integration test (MJPEG in, H.264 ES to file)
+add_executable(test_uvc_vdec test_uvc_vdec.c)
+target_compile_definitions(test_uvc_vdec PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_uvc_vdec PRIVATE mpp)
+target_include_directories(test_uvc_vdec PRIVATE ${MPP_INCLUDE_DIRS})
+add_test(NAME test_uvc_vdec COMMAND $<TARGET_FILE:test_uvc_vdec>)
+
+# File-based single-module codec tests
+add_executable(test_vi_venc_file test_vi_venc_file.c)
+target_compile_definitions(test_vi_venc_file PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_venc_file PRIVATE mpp)
+target_include_directories(test_vi_venc_file PRIVATE ${MPP_INCLUDE_DIRS})
+
+# VENC: API / format / param / multi-channel regression (select via --test).
+# Uses synthetic NV12 frames, no external input required.
+add_executable(test_venc venc/test_venc.c)
+target_compile_definitions(test_venc PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_venc PRIVATE mpp)
+target_include_directories(test_venc PRIVATE ${MPP_INCLUDE_DIRS})
+add_test(NAME test_venc COMMAND $<TARGET_FILE:test_venc> --test api)
+
+# Hardware-independent regressions against the actual plugin implementation.
+# Unused hardware entry points are discarded; the layout test scripts ioctl.
+foreach(name test_venc_rgb_mapping test_venc_rgb_layout test_venc_userptr)
+    add_executable(${name} venc/${name}.c)
+    target_compile_definitions(${name} PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_include_directories(${name} PRIVATE ${MPP_INCLUDE_DIRS}
+        ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/include)
+    target_link_options(${name} PRIVATE -Wl,--gc-sections)
+    add_test(NAME ${name} COMMAND $<TARGET_FILE:${name}>)
+endforeach()
+
+# Synchronous borrowing and asynchronous input ownership with a fake AL.
+add_executable(test_venc_input_sync venc/test_venc_input_sync.c)
+target_compile_definitions(test_venc_input_sync PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_venc_input_sync PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_venc_input_sync PRIVATE mpp)
+target_link_options(test_venc_input_sync PRIVATE -Wl,--gc-sections)
+add_test(NAME test_venc_input_sync COMMAND $<TARGET_FILE:test_venc_input_sync>)
+set_tests_properties(test_venc_input_sync PROPERTIES TIMEOUT 10)
+
+# Hardware-only USERPTR input regression; invoke explicitly on the codec device.
+add_executable(test_venc_userptr_hw venc/test_venc_userptr_hw.c)
+target_compile_definitions(test_venc_userptr_hw PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_venc_userptr_hw PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_venc_userptr_hw PRIVATE mpp)
+
+# VDEC: API / multi-codec / scale regression (select suites via --test)
+# Paths are relative to this directory (test/), not project root.
+set(TEST_VDEC_PARSE_SRCS
+    vdec/parse/parse.c
+    vdec/parse/h264parse.c
+    vdec/parse/h265parse.c
+    vdec/parse/mjpegparse.c
+    vdec/parse/defaultparse.c)
+add_executable(test_vdec vdec/test_vdec.c ${TEST_VDEC_PARSE_SRCS})
+target_compile_definitions(test_vdec PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vdec PRIVATE mpp)
+target_include_directories(test_vdec PRIVATE ${MPP_INCLUDE_DIRS}
+    "${CMAKE_CURRENT_SOURCE_DIR}/vdec/include")
+add_test(NAME test_vdec COMMAND $<TARGET_FILE:test_vdec> --test api)
+
+# Hardware-independent tests of the real shared PULL/BIND readout path.
+find_package(Threads REQUIRED)
+foreach(input_test test_vdec_input test_vdec_input_poll test_vdec_input_port)
+    add_executable(${input_test} vdec/${input_test}.c)
+    target_compile_definitions(${input_test} PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_include_directories(${input_test} PRIVATE ${MPP_INCLUDE_DIRS}
+        ${CMAKE_SOURCE_DIR}/mpi/vdec ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/include)
+    target_link_libraries(${input_test} PRIVATE Threads::Threads)
+    target_link_options(${input_test} PRIVATE -Wl,--gc-sections)
+    add_test(NAME ${input_test} COMMAND $<TARGET_FILE:${input_test}>)
+    set_tests_properties(${input_test} PROPERTIES TIMEOUT 10)
+endforeach()
+target_sources(test_vdec_input_port PRIVATE ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/linlonv5v7_mjpeg.c)
+
+add_executable(test_vdec_output
+    vdec/test_vdec_output.c
+    ${CMAKE_SOURCE_DIR}/mpi/vdec/vdec_bufpool.c)
+target_compile_definitions(test_vdec_output PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_vdec_output PRIVATE ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/mpi/vdec)
+target_link_libraries(test_vdec_output PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME test_vdec_output COMMAND $<TARGET_FILE:test_vdec_output>)
+set_tests_properties(test_vdec_output PROPERTIES TIMEOUT 15)
+
+add_executable(test_vdec_output_requirement vdec/test_vdec_output_requirement.c)
+target_compile_definitions(test_vdec_output_requirement PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_vdec_output_requirement PRIVATE ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/include)
+target_link_options(test_vdec_output_requirement PRIVATE -Wl,--gc-sections)
+add_test(NAME test_vdec_output_requirement COMMAND $<TARGET_FILE:test_vdec_output_requirement>)
+
+add_executable(test_vdec_buffer_payload
+    vdec/test_vdec_buffer_payload.c
+    ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/linlonv5v7_buffer.c)
+target_include_directories(test_vdec_buffer_payload PRIVATE ${MPP_INCLUDE_DIRS}
+    ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/include)
+target_link_options(test_vdec_buffer_payload PRIVATE -Wl,--gc-sections)
+add_test(NAME test_vdec_buffer_payload COMMAND $<TARGET_FILE:test_vdec_buffer_payload>)
+
+# Hardware-only regression; intentionally not registered with CTest.
+add_executable(test_vdec_backpressure vdec/test_vdec_backpressure.c)
+target_compile_definitions(test_vdec_backpressure PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vdec_backpressure PRIVATE mpp)
+target_include_directories(test_vdec_backpressure PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_mjpeg_zero_dri
+    vdec/test_mjpeg_zero_dri.c
+    ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/linlonv5v7_mjpeg.c)
+target_include_directories(test_mjpeg_zero_dri PRIVATE
+    ${CMAKE_SOURCE_DIR}/al/vcodec/linlonv5v7/include)
+add_test(NAME test_mjpeg_zero_dri COMMAND $<TARGET_FILE:test_mjpeg_zero_dri>)
+
+# Hardware-only regression; intentionally not registered with CTest.
+add_executable(test_vdec_resolution_change vdec/test_vdec_resolution_change.c ${TEST_VDEC_PARSE_SRCS})
+target_compile_definitions(test_vdec_resolution_change PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vdec_resolution_change PRIVATE mpp)
+target_include_directories(test_vdec_resolution_change PRIVATE ${MPP_INCLUDE_DIRS}
+    "${CMAKE_CURRENT_SOURCE_DIR}/vdec/include")
+
+# Demo executables
+add_executable(test_v2d test_v2d.c)
+target_compile_definitions(test_v2d PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_v2d PRIVATE mpp)
+target_include_directories(test_v2d PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_v2d_draw test_v2d_draw.c)
+target_compile_definitions(test_v2d_draw PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_v2d_draw PRIVATE mpp)
+target_include_directories(test_v2d_draw PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_v2d_blend test_v2d_blend.c)
+target_compile_definitions(test_v2d_blend PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_v2d_blend PRIVATE mpp)
+target_include_directories(test_v2d_blend PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_v2d_mask test_v2d_mask.c)
+target_compile_definitions(test_v2d_mask PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_v2d_mask PRIVATE mpp)
+target_include_directories(test_v2d_mask PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_v2d_boarder_fill test_v2d_boarder_fill.c)
+target_compile_definitions(test_v2d_boarder_fill PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_v2d_boarder_fill PRIVATE mpp)
+target_include_directories(test_v2d_boarder_fill PRIVATE ${MPP_INCLUDE_DIRS})
+
+if(TARGET mpp_cpp)
+    add_executable(test_vi_cpp test_vi_cpp.c)
+    target_compile_definitions(test_vi_cpp PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_link_libraries(test_vi_cpp PRIVATE mpp)
+    target_include_directories(test_vi_cpp PRIVATE ${MPP_INCLUDE_DIRS})
+
+    add_executable(test_vi_cpp_multi_output test_vi_cpp_multi_output.c)
+    target_compile_definitions(test_vi_cpp_multi_output PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_link_libraries(test_vi_cpp_multi_output PRIVATE mpp)
+    target_include_directories(test_vi_cpp_multi_output PRIVATE ${MPP_INCLUDE_DIRS})
+else()
+    message(STATUS "mpp_cpp not available, skipping vi_cpp_demo and vi_cpp_multi_output_demo")
+endif()
+
+add_executable(test_vi_k1_cam test_vi_k1_cam.c)
+target_compile_definitions(test_vi_k1_cam PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_k1_cam PRIVATE mpp)
+target_include_directories(test_vi_k1_cam PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_vi_k3_cam test_vi_k3_cam.c)
+target_compile_definitions(test_vi_k3_cam PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_k3_cam PRIVATE mpp)
+target_include_directories(test_vi_k3_cam PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_vi_k3_cam_yuv test_vi_k3_cam_yuv.c)
+target_compile_definitions(test_vi_k3_cam_yuv PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_k3_cam_yuv PRIVATE mpp)
+target_include_directories(test_vi_k3_cam_yuv PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_vi_k1_ispbypass test_vi_k1_ispbypass.c)
+target_compile_definitions(test_vi_k1_ispbypass PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_k1_ispbypass PRIVATE mpp)
+target_include_directories(test_vi_k1_ispbypass PRIVATE ${MPP_INCLUDE_DIRS})
+
+add_executable(test_vi_isp_cam_api test_vi_isp_cam_api.c)
+target_compile_definitions(test_vi_isp_cam_api PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_isp_cam_api PRIVATE mpp)
+target_include_directories(test_vi_isp_cam_api PRIVATE ${MPP_INCLUDE_DIRS})
+
+# ROS2 ISP camera examples are built by the top-level build_ros2_examples
+# target when BUILD_ROS2_EXAMPLES is AUTO/ON and ROS2 + colcon are available.
+
+add_executable(test_vi_k1_offline_addr test_vi_k1_offline_addr.c)
+target_compile_definitions(test_vi_k1_offline_addr PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_link_libraries(test_vi_k1_offline_addr PRIVATE mpp)
+target_include_directories(test_vi_k1_offline_addr PRIVATE ${MPP_INCLUDE_DIRS})
+
+set_tests_properties(test_multiproc PROPERTIES
+    LABELS "slow;multiproc"
+)
+
+# Stream ownership tests use isolated stubs; no hardware or global SHM.
+foreach(name test_sys_stream_ref test_vdec_stream_ref)
+    add_executable(${name} ${name}.c)
+    target_compile_definitions(${name} PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_include_directories(${name} PRIVATE ${MPP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/mpi/vdec)
+    target_link_libraries(${name} PRIVATE pthread)
+    target_link_options(${name} PRIVATE -Wl,--gc-sections)
+    add_test(NAME ${name} COMMAND $<TARGET_FILE:${name}>)
+endforeach()
+
+# Hardware-only: run explicitly on K3, not through CTest.
+add_executable(test_stream_vb_pipeline test_stream_vb_pipeline.c)
+target_compile_definitions(test_stream_vb_pipeline PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_stream_vb_pipeline PRIVATE ${MPP_INCLUDE_DIRS})
+target_link_libraries(test_stream_vb_pipeline PRIVATE mpp dl pthread)
+target_link_options(test_stream_vb_pipeline PRIVATE -Wl,--export-dynamic)
+
+# Standalone implementation tests share the runtime logging core.
+foreach(log_test test_venc_rgb_mapping test_venc_rgb_layout test_venc_userptr
+        test_vdec_input test_vdec_input_poll test_vdec_input_port test_vdec_output
+        test_vdec_output_requirement test_vdec_buffer_payload
+        test_sys_stream_ref test_vdec_stream_ref)
+    target_link_libraries(${log_test} PRIVATE utils Threads::Threads)
+endforeach()
+
+# Hardware-independent syslog transport and log-level regression.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(test_log_fixture log/test_log_fixture.c)
+    target_include_directories(test_log_fixture PRIVATE ${MPP_INCLUDE_DIRS})
+    target_link_libraries(test_log_fixture PRIVATE mpp)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME test_log_syslog COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/log/test_log_syslog.py
+            $<TARGET_FILE:test_log_fixture>)
+        set_tests_properties(test_log_syslog PROPERTIES TIMEOUT 30)
+    endif()
+endif()
+
+# Plugins are no longer installed as a build side effect, so point the loader
+# at this build tree (MPP_PLUGIN_DIR, see al/module.c). Otherwise CTest would
+# silently exercise whatever plugin copies happen to be in /usr/lib.
+get_property(mpp_ctest_names DIRECTORY PROPERTY TESTS)
+if(mpp_ctest_names)
+    set_property(TEST ${mpp_ctest_names} APPEND PROPERTY ENVIRONMENT
+        "MPP_PLUGIN_DIR=${CMAKE_BINARY_DIR}/lib"
+    )
+endif()

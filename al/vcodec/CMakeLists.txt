@@ -1,19 +1,37 @@
-#------------------------------------------------------------
-# @Copyright 2022-2023 SPACEMIT. All rights reserved.
-# @Use of this source code is governed by a BSD-style license
-# @that can be found in the LICENSE file.
-# @
-# @Author: David(qiang.fu@spacemit.com)
-# @Date: 2022-12-28 11:13:50
-# @LastEditTime: 2023-08-03 20:10:39
-# @Description: the cmake script of al layer.
-#------------------------------------------------------------
+# ============================================================
+# al/vcodec  →  V4L2 codec plugins (shared libraries, dlopen'd at runtime)
+# ============================================================
 
-add_subdirectory(chipmedia)
-add_subdirectory(openmax)
-add_subdirectory(ffmpeg)
-add_subdirectory(v4l2)
-add_subdirectory(openh264)
-add_subdirectory(verisilicon)
-add_subdirectory(k1)
-add_subdirectory(debug)
+# ---- LinlonV5V7 plugin ----
+# BEFORE ensures project headers win over stale /usr/include copies.
+include_directories(BEFORE
+    linlonv5v7/include
+    ${PROJECT_SOURCE_DIR}/include/venc
+    ${PROJECT_SOURCE_DIR}/include/vdec
+)
+
+set(LINLONV5V7_SRCS
+    linlonv5v7/linlonv5v7_dec.c
+    linlonv5v7/linlonv5v7_mjpeg.c
+    linlonv5v7/linlonv5v7_enc.c
+    linlonv5v7/linlonv5v7_codec.c
+    linlonv5v7/linlonv5v7_buffer.c
+    linlonv5v7/linlonv5v7_port.c
+)
+
+add_library(v4l2_linlonv5v7_codec SHARED ${LINLONV5V7_SRCS})
+
+# Link mpp shared library if available, otherwise just rely on include paths
+# Keep libspacemit_mpp in DT_NEEDED when the codec plugin is loaded with RTLD_LOCAL.
+target_link_libraries(v4l2_linlonv5v7_codec PRIVATE
+    -Wl,--no-as-needed mpp -Wl,--as-needed)
+
+# Build-tree plugins sit next to libspacemit_mpp.so so that MPP_PLUGIN_DIR
+# can point at a single directory (see al/module.c).
+set_target_properties(v4l2_linlonv5v7_codec PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
+
+install(TARGETS v4l2_linlonv5v7_codec
+    LIBRARY DESTINATION lib
+)

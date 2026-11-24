@@ -1,49 +1,81 @@
-#------------------------------------------------------------
-# @Copyright 2022-2023 SPACEMIT. All rights reserved.
-# @Use of this source code is governed by a BSD-style license
-# @that can be found in the LICENSE file.
-# @
-# @Author: David(qiang.fu@spacemit.com)
-# @Date: 2022-12-28 11:03:57
-# @LastEditTime: 2023-02-03 15:27:06
-# @Description: the cmake script of mpi.
-#------------------------------------------------------------
+# ============================================================
+# mpi - All MPI sub-module libraries
+# ============================================================
 
-include_directories(include)
-include_directories(${PROJECT_SOURCE_DIR}/include)
-include_directories(${PROJECT_SOURCE_DIR}/al/include)
-include_directories(${PROJECT_SOURCE_DIR}/utils/include)
-include_directories(../../../linux/include/uapi)
+add_subdirectory(sys)
+add_subdirectory(vi)
+add_subdirectory(vo)
+add_subdirectory(venc)
+add_subdirectory(vdec)
+add_subdirectory(demux)
+add_subdirectory(mux)
+add_subdirectory(v2d)
+add_subdirectory(cpp)
+add_subdirectory(uvc)
 
-set(SRC_LIST ./sys.c
-	     ./vdec.c
-	     ./venc.c
-	     ./g2d.c
-	     ./module.c
-		 ./vo.c
-		 ./vi.c)
-add_library(spacemit_mpp SHARED ${SRC_LIST})
-target_link_libraries(spacemit_mpp  utils)
-target_link_libraries(spacemit_mpp  dl)
-target_link_libraries(spacemit_mpp  pthread)
-SET_TARGET_PROPERTIES(spacemit_mpp  PROPERTIES VERSION 0.0.15 SOVERSION 0)
+# ============================================================
+# libspacemit_mpp.so  –  unified shared library aggregating all OBJECT modules
+# ============================================================
 
-option(VC8000 "vc8000" OFF)
-option(SOFT_OPENH264 "openh264" ON)
-option(LINLONV5V7 "linlonv5v7" OFF)
+add_library(mpp SHARED)
 
-if(VC8000)
-target_link_libraries(spacemit_mpp vc8000)
+# Aggregate all OBJECT libraries into a single libspacemit_mpp.so
+target_sources(mpp PRIVATE
+    $<TARGET_OBJECTS:mpp_sys>
+    $<TARGET_OBJECTS:mpp_al_module>
+    $<TARGET_OBJECTS:mpp_vi>
+    $<TARGET_OBJECTS:mpp_vo>
+    $<TARGET_OBJECTS:mpp_venc>
+    $<TARGET_OBJECTS:mpp_vdec>
+    $<TARGET_OBJECTS:mpp_demux>
+    $<TARGET_OBJECTS:mpp_mux>
+    $<TARGET_OBJECTS:mpp_v2d>
+    $<TARGET_OBJECTS:mpp_uvc>
+)
+
+# Conditionally add utils (Linux-only) and mpp_cpp (platform-dependent)
+if(TARGET utils)
+    target_sources(mpp PRIVATE $<TARGET_OBJECTS:utils>)
 endif()
 
-if(LINLONV5V7)
-target_link_libraries(spacemit_mpp linlonv5v7)
+if(MPP_CPP_AVAILABLE AND TARGET mpp_cpp)
+    target_sources(mpp PRIVATE $<TARGET_OBJECTS:mpp_cpp>)
+    # Also expose for test/CMakeLists.txt
+    set(MPP_HAS_CPP ON PARENT_SCOPE)
 endif()
 
-if(SOFT_OPENH264 AND COMPILE_OPENH264)
-message(STATUS "core link soft_openh264 so")
-#target_link_libraries(spacemit_mpp soft_openh264)
+# ---- Public include directories (propagated to consumers) ----
+target_include_directories(mpp PUBLIC
+    ${MPP_INCLUDE_DIRS}
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/utils/include>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/utils/os/include>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/al/include>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/al/vi/include>
+)
+
+# ---- External dependencies (unified on the final mpp target) ----
+find_package(Threads REQUIRED)
+target_link_libraries(mpp PUBLIC Threads::Threads)
+if(TARGET mpp_demux_ffmpeg)
+    target_link_libraries(mpp PRIVATE mpp_demux_ffmpeg)
 endif()
 
-install(TARGETS spacemit_mpp LIBRARY
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/lib")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(mpp PUBLIC ${CMAKE_DL_LIBS} rt)
+endif()
+
+# K1 cpp library (from mpi/cpp)
+if(MPP_CPP_AVAILABLE AND MPP_CPP_LINK_LIBS)
+    target_link_directories(mpp PRIVATE ${MPP_CPP_LIB_DIR})
+    target_link_libraries(mpp PRIVATE ${MPP_CPP_LINK_LIBS})
+endif()
+
+# ---- Output & install ----
+set_target_properties(mpp PROPERTIES
+    OUTPUT_NAME "spacemit_mpp"
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 1
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
+
+install(TARGETS mpp LIBRARY DESTINATION lib)
