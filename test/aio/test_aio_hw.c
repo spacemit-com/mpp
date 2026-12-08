@@ -791,16 +791,16 @@ static VOID cmd_controls(void) {
         play_run(&stRes, 2);
         atomic_store(&bStop, MPP_TRUE);
         pthread_join(stThread, NULL);
-        if (AO_QueryChnStat(0, 0, &stStat) == SYS_ERR_OK)
-            u64StarvedAfter = stStat.u64UnderrunPeriods;
         /*
-         * The window includes the start-up beat before the first frame and
-         * the tail after the last one: the device keeps playing silence from
-         * its buffer while the channel has nothing left, and those periods
-         * are counted. Neither is a mixing fault, so allow the device depth.
+         * Channel 0 keeps a frame queued for the whole mix, so it may only
+         * be starved between the snapshot and its first frame, while the
+         * second device channel comes up. play_run samples its counter
+         * before it starts draining the tail, so the silent periods after
+         * the last frame are not counted here.
          */
+        u64StarvedAfter = stRes.u64UnderrunsBeforeEnd;
         CHECK(stRes.s32Err == SYS_ERR_OK && stArg.s32Err == SYS_ERR_OK &&
-            u64StarvedAfter - u64StarvedBefore <= HW_FRM_NUM + 4,
+            u64StarvedAfter - u64StarvedBefore <= HW_FRM_NUM,
             "two channels played together (main err %d, starved %llu over the mix, mix err %d)", stRes.s32Err,
             (unsigned long long)(u64StarvedAfter - u64StarvedBefore), stArg.s32Err);
         CHECK(AO_DisableChn(0, 1) == SYS_ERR_OK, "second channel down");
