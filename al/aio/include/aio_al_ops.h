@@ -104,6 +104,18 @@ typedef struct _AioAlOps {
     S32 (*pcm_recover)(AioAlPcm *pstPcm, S32 s32Err);
 
     S32 (*pcm_get_status)(AioAlPcm *pstPcm, AioAlPcmStatus *pstStatus);
+
+    /*
+     * Optional analog controls of the card codec. NULL means the backend
+     * has none; the MPI then reports the control as unsupported. Gains are
+     * integer dB, as reported by the hardware. The card index is the one in
+     * AioDevRouteS.s32Dev.
+     */
+    S32 (*mixer_get_range)(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstRange);
+    S32 (*mixer_get_gain)(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstGain);
+    S32 (*mixer_set_gain)(S32 s32Card, AioAlDir eDir, const AudioAnalogGainS *pstGain);
+    S32 (*mixer_get_mute)(S32 s32Card, AioAlDir eDir, BOOL *pbMute);
+    S32 (*mixer_set_mute)(S32 s32Card, AioAlDir eDir, BOOL bMute);
 } AioAlOps;
 
 /* The returned pointer must remain valid for the lifetime of the plugin. */

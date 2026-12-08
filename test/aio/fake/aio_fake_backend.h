@@ -74,6 +74,11 @@ VOID fake_playback_tick(U32 u32Periods);
 /* Wait until the device thread of that direction is blocked in pcm_wait. */
 BOOL fake_wait_idle(AioAlDir eDir);
 
+/* Analog control of the fake card: on by default, range -20..30 dB. */
+VOID fake_set_mixer(BOOL bEnabled, S32 s32MinGain, S32 s32MaxGain);
+BOOL fake_mixer_mute(AioAlDir eDir);
+S32 fake_mixer_gain(AioAlDir eDir);
+
 /* Everything written to the playback device so far. */
 U64 fake_playback_frames(VOID);
 const U8 *fake_playback_data(VOID);
