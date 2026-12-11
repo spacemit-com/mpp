@@ -451,8 +451,23 @@ static void test_ao_clear(void) {
     ao_down();
 }
 
+typedef struct _DrainArg {
+    pthread_t stThread;
+    atomic_int iTid;
+    S32 s32Ret;
+} DrainArg;
+
+static void *drain_thread(void *pArg) {
+    DrainArg *pstArg = (DrainArg *)pArg;
+
+    atomic_store(&pstArg->iTid, test_gettid());
+    pstArg->s32Ret = AO_DrainChn(0, 0, 3000);
+    return NULL;
+}
+
 static void test_ao_drain_eos(void) {
     AudioEventS stEvent;
+    DrainArg stDrain;
 
     REQUIRE_EQ(ao_up(1), SYS_ERR_OK);
     REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
@@ -472,6 +487,21 @@ static void test_ao_drain_eos(void) {
     REQUIRE_EQ(send_dc(0, 1, 4000, AIO_NO_BLOCK), SYS_ERR_BUSY);
     REQUIRE(fake_playback_advance(FRM_NUM + 2));
     REQUIRE_EQ(send_dc(0, 1, 5000, AIO_NO_BLOCK), SYS_ERR_OK);
+
+    /*
+     * A blocking drain that overlaps the end of stream succeeds. Finishing
+     * the stream closes the playback epoch so that the next send starts a new
+     * one; that must not look like an abort to the drain that was waiting.
+     */
+    REQUIRE_EQ(send_dc(0, 1, 6000, AIO_NO_BLOCK), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SendEndOfStream(0, 0, MPP_FALSE), SYS_ERR_OK);
+    stDrain.s32Ret = 12345;
+    atomic_store(&stDrain.iTid, 0);
+    REQUIRE(pthread_create(&stDrain.stThread, NULL, drain_thread, &stDrain) == 0);
+    REQUIRE(test_wait_blocked(&stDrain.iTid));
+    REQUIRE(fake_playback_advance(FRM_NUM + 2));
+    pthread_join(stDrain.stThread, NULL);
+    REQUIRE_EQ(stDrain.s32Ret, SYS_ERR_OK);
     ao_down();
 }
 

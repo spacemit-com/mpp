@@ -1928,12 +1928,21 @@ S32 AO_DrainChn(AO_DEV AoDev, AO_CHN AoChn, S32 s32MilliSec) {
         aio_deadline(&stDeadline, s32MilliSec);
     pthread_mutex_unlock(&g_stAo.stCtlLock);
     for (;;) {
-        if (!pstChn->bEnabled || pstChn->u64Epoch != u64Epoch) {
+        if (!pstChn->bEnabled) {
             ret = AO_ERR_ABORTED;
             break;
         }
+        /*
+         * The drain state is checked before the epoch. Completing an end of
+         * stream closes the playback epoch so that the next send starts a new
+         * one; the drain it completes was still serviced, not aborted.
+         */
         if (!pstChn->bDraining) {
             ret = pstChn->bDrainAborted ? AO_ERR_ABORTED : SYS_ERR_OK;
+            break;
+        }
+        if (pstChn->u64Epoch != u64Epoch) {
+            ret = AO_ERR_ABORTED;
             break;
         }
         if (bTimedOut) {
