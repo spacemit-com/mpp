@@ -1927,6 +1927,12 @@ S32 AO_DrainChn(AO_DEV AoDev, AO_CHN AoChn, S32 s32MilliSec) {
     if (s32MilliSec > 0)
         aio_deadline(&stDeadline, s32MilliSec);
     pthread_mutex_unlock(&g_stAo.stCtlLock);
+    /*
+     * Counted as a waiter so that disabling the channel waits for this call
+     * to leave. Otherwise a quick re-enable could reset the drain state
+     * before the wake-up and an aborted drain would report success.
+     */
+    pstChn->u32Waiters++;
     for (;;) {
         if (!pstChn->bEnabled) {
             ret = AO_ERR_ABORTED;
@@ -1959,6 +1965,9 @@ S32 AO_DrainChn(AO_DEV AoDev, AO_CHN AoChn, S32 s32MilliSec) {
             bTimedOut = MPP_TRUE;
         }
     }
+    pstChn->u32Waiters--;
+    if (!pstChn->bEnabled)
+        pthread_cond_broadcast(&pstChn->stCond);
     pthread_mutex_unlock(&pstChn->stLock);
 
     return ret;

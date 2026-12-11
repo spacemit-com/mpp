@@ -505,6 +505,31 @@ static void test_ao_drain_eos(void) {
     ao_down();
 }
 
+/*
+ * A drain that is waiting when the channel is disabled is aborted, even if
+ * the channel is enabled again before the waiter gets to run: re-enabling
+ * resets the drain state, so the waiter must have left before that.
+ */
+static void test_ao_drain_disable(void) {
+    DrainArg stDrain;
+    U32 i;
+
+    REQUIRE_EQ(ao_up(1), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+    for (i = 0; i < 50; i++) {
+        REQUIRE_EQ(send_dc(0, 1, 1000, AIO_NO_BLOCK), SYS_ERR_OK);
+        stDrain.s32Ret = 12345;
+        atomic_store(&stDrain.iTid, 0);
+        REQUIRE(pthread_create(&stDrain.stThread, NULL, drain_thread, &stDrain) == 0);
+        REQUIRE(test_wait_blocked(&stDrain.iTid));
+        REQUIRE_EQ(AO_DisableChn(0, 0), SYS_ERR_OK);
+        REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+        pthread_join(stDrain.stThread, NULL);
+        REQUIRE_EQ(stDrain.s32Ret, AO_ERR_ABORTED);
+    }
+    ao_down();
+}
+
 /* ======================== AO: position / delay / channel gain ======================== */
 
 static void test_ao_position_delay(void) {
@@ -715,6 +740,7 @@ int main(void) {
     RUN(test_ao_pause_resume);
     RUN(test_ao_clear);
     RUN(test_ao_drain_eos);
+    RUN(test_ao_drain_disable);
     RUN(test_ao_position_delay);
     RUN(test_ao_chn_gain);
     RUN(test_ao_mixing_and_track);
