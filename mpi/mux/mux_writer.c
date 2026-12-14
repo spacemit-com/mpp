@@ -17,8 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "mux_common.h"
-
 MuxWriter *MuxWriter_Create(MuxFileFormat eFormat, FILE *pFile, MuxCodecType eCodec, U32 u32Width, U32 u32Height,
                             U32 u32Fps, U32 u32FragDurationMs) {
     MuxWriter *pWr;
@@ -74,7 +72,11 @@ S32 MuxWriter_Write(MuxWriter *pWr, const U8 *pu8Data, U32 u32Size, BOOL bKeyFra
     if (!pu8Data || u32Size == 0) {
         return ERR_MUX_INVALID_ARG;
     }
-    return pWr->pstOps->pfnWrite(pWr, pu8Data, u32Size, bKeyFrame, u64PtsUs);
+    S32 ret = pWr->pstOps->pfnWrite(pWr, pu8Data, u32Size, bKeyFrame, u64PtsUs);
+    if (ret != ERR_MUX_OK)
+        return ret;
+    /* Surface buffered I/O errors before the file layer accounts for the packet. */
+    return fflush(pWr->pFile) == 0 && !ferror(pWr->pFile) ? ERR_MUX_OK : ERR_MUX_WRITE_FAIL;
 }
 
 S32 MuxWriter_Finish(MuxWriter *pWr) {
@@ -90,7 +92,6 @@ U64 MuxWriter_GetBytesWritten(MuxWriter *pWr) {
     if (!pWr || !pWr->pFile) {
         return 0;
     }
-    fflush(pWr->pFile);
     off = ftello(pWr->pFile);
     return (off > 0) ? (U64)off : 0;
 }

@@ -6,6 +6,21 @@ Files: *
 Copyright: (C) 2026 SpacemiT (Beijing) Technology Co. Ltd.
 License: MIT
 
+Files: thirdparty/media-server/lib/*
+       thirdparty/media-server/include/lib*
+Copyright: 2018 chen
+License: MIT
+
+Files: thirdparty/media-server/include/ireader/avcodec/*
+       thirdparty/media-server/LICENSE.ireader-avcodec
+Copyright: 2022 tao3@outlook.com
+License: MIT
+
+Files: thirdparty/media-server/include/ireader/sdk/*
+       thirdparty/media-server/LICENSE.ireader-sdk
+Copyright: 2018 chen
+License: MIT
+
 Files: thirdparty/unity/unity.c
        thirdparty/unity/unity.h
 Copyright: 2007-24 Mike Karlesky, Mark VanderVoord, & Greg Williams
