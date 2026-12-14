@@ -58,9 +58,7 @@ target_include_directories(mpp PUBLIC
 # ---- External dependencies (unified on the final mpp target) ----
 find_package(Threads REQUIRED)
 target_link_libraries(mpp PUBLIC Threads::Threads)
-if(TARGET mpp_demux_ffmpeg)
-    target_link_libraries(mpp PRIVATE mpp_demux_ffmpeg)
-endif()
+target_link_libraries(mpp PRIVATE ms_media)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(mpp PUBLIC ${CMAKE_DL_LIBS} rt)

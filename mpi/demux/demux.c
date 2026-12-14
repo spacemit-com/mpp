@@ -23,30 +23,36 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "common/url_parser.h"
+#include "adapter/url_parser.h"
 #include "sys/sys_api.h"
 #include "sys/vb_api.h"
 #include "sys/dma_alloc.h"
 #include "sys/mpp_shm.h"
 
 #ifdef DEMUX_RTSP
-#include "protocol/rtsp/rtsp_client.h"
+#include "adapter/rtsp_client.h"
+#endif
+#ifdef DEMUX_RTMP
+#include "adapter/rtmp_client.h"
+#endif
+#ifdef DEMUX_HLS
+#include "adapter/hls_client.h"
 #endif
 
 #ifdef DEMUX_MP4
-#include "container/mp4/mp4_demuxer.h"
+#include "adapter/mp4_demuxer.h"
 #endif
 
 #ifdef DEMUX_MKV
-#include "container/mkv/mkv_demuxer.h"
+#include "adapter/mkv_demuxer.h"
 #endif
 
 #ifdef DEMUX_FLV
-#include "container/flv/flv_demuxer.h"
+#include "adapter/flv_demuxer.h"
 #endif
 
 #ifdef DEMUX_TS
-#include "container/ts/ts_demuxer.h"
+#include "adapter/ts_demuxer.h"
 #endif
 
 struct _DemuxCtx {
@@ -56,6 +62,12 @@ struct _DemuxCtx {
     union {
 #ifdef DEMUX_RTSP
         RtspClient *pRtsp;
+#endif
+#ifdef DEMUX_RTMP
+        RtmpClient *pRtmp;
+#endif
+#ifdef DEMUX_HLS
+        HlsClient *pHls;
 #endif
 #ifdef DEMUX_MP4
         Mp4Demuxer *pMp4;
@@ -103,11 +115,11 @@ DemuxProtocol Demux_DetectProtocol(const CHAR *pszUrl) {
     /* Check file extension */
     if (Url_IsFile(pszUrl)) {
         const CHAR *pExt = Url_GetExtension(pszUrl);
-        if (ext_matches(pExt, "mp4"))
+        if (ext_matches(pExt, "mp4") || ext_matches(pExt, "mov"))
             return DEMUX_PROTO_FILE_MP4;
         if (ext_matches(pExt, "mkv"))
             return DEMUX_PROTO_FILE_MKV;
-        if (ext_matches(pExt, "ts"))
+        if (ext_matches(pExt, "ts") || ext_matches(pExt, "m2ts") || ext_matches(pExt, "mts"))
             return DEMUX_PROTO_FILE_TS;
         if (ext_matches(pExt, "flv"))
             return DEMUX_PROTO_FILE_FLV;
@@ -191,6 +203,24 @@ DemuxCtx *Demux_Create(const CHAR *pszUrl) {
         }
         break;
 #endif
+#ifdef DEMUX_RTMP
+    case DEMUX_PROTO_RTMP:
+        pCtx->impl.pRtmp = RtmpClient_Create();
+        if (!pCtx->impl.pRtmp) {
+            free(pCtx);
+            return NULL;
+        }
+        break;
+#endif
+#ifdef DEMUX_HLS
+    case DEMUX_PROTO_HLS:
+        pCtx->impl.pHls = HlsClient_Create();
+        if (!pCtx->impl.pHls) {
+            free(pCtx);
+            return NULL;
+        }
+        break;
+#endif
 #ifdef DEMUX_MP4
     case DEMUX_PROTO_FILE_MP4:
         pCtx->impl.pMp4 = Mp4Demuxer_Create();
@@ -210,6 +240,7 @@ DemuxCtx *Demux_Create(const CHAR *pszUrl) {
         break;
 #endif
 #ifdef DEMUX_FLV
+    case DEMUX_PROTO_HTTP_FLV:
     case DEMUX_PROTO_FILE_FLV:
         pCtx->impl.pFlv = FlvDemuxer_Create();
         if (!pCtx->impl.pFlv) {
@@ -242,6 +273,20 @@ VOID Demux_Destroy(DemuxCtx *pCtx) {
         }
         break;
 #endif
+#ifdef DEMUX_RTMP
+    case DEMUX_PROTO_RTMP:
+        if (pCtx->impl.pRtmp) {
+            RtmpClient_Destroy(pCtx->impl.pRtmp);
+        }
+        break;
+#endif
+#ifdef DEMUX_HLS
+    case DEMUX_PROTO_HLS:
+        if (pCtx->impl.pHls) {
+            HlsClient_Destroy(pCtx->impl.pHls);
+        }
+        break;
+#endif
 #ifdef DEMUX_MP4
     case DEMUX_PROTO_FILE_MP4:
         if (pCtx->impl.pMp4) {
@@ -257,6 +302,7 @@ VOID Demux_Destroy(DemuxCtx *pCtx) {
         break;
 #endif
 #ifdef DEMUX_FLV
+    case DEMUX_PROTO_HTTP_FLV:
     case DEMUX_PROTO_FILE_FLV:
         if (pCtx->impl.pFlv) {
             FlvDemuxer_Destroy(pCtx->impl.pFlv);
@@ -283,6 +329,14 @@ S32 Demux_Open(DemuxCtx *pCtx, BOOL bPreferTcp, U32 u32TimeoutMs) {
     case DEMUX_PROTO_RTSP:
         return RtspClient_Connect(pCtx->impl.pRtsp, pCtx->szUrl, bPreferTcp, u32TimeoutMs);
 #endif
+#ifdef DEMUX_RTMP
+    case DEMUX_PROTO_RTMP:
+        return RtmpClient_Connect(pCtx->impl.pRtmp, pCtx->szUrl, u32TimeoutMs);
+#endif
+#ifdef DEMUX_HLS
+    case DEMUX_PROTO_HLS:
+        return HlsClient_Open(pCtx->impl.pHls, pCtx->szUrl, u32TimeoutMs);
+#endif
 #ifdef DEMUX_MP4
     case DEMUX_PROTO_FILE_MP4:
         return Mp4Demuxer_Open(pCtx->impl.pMp4, pCtx->szUrl);
@@ -292,8 +346,9 @@ S32 Demux_Open(DemuxCtx *pCtx, BOOL bPreferTcp, U32 u32TimeoutMs) {
         return TsDemuxer_Open(pCtx->impl.pTs, pCtx->szUrl);
 #endif
 #ifdef DEMUX_FLV
+    case DEMUX_PROTO_HTTP_FLV:
     case DEMUX_PROTO_FILE_FLV:
-        return FlvDemuxer_Open(pCtx->impl.pFlv, pCtx->szUrl);
+        return FlvDemuxer_Open(pCtx->impl.pFlv, pCtx->szUrl, u32TimeoutMs);
 #endif
     default:
         return ERR_DEMUX_OPEN_FAIL;
@@ -315,6 +370,16 @@ VOID Demux_Close(DemuxCtx *pCtx) {
         RtspClient_Disconnect(pCtx->impl.pRtsp);
         break;
 #endif
+#ifdef DEMUX_RTMP
+    case DEMUX_PROTO_RTMP:
+        RtmpClient_Disconnect(pCtx->impl.pRtmp);
+        break;
+#endif
+#ifdef DEMUX_HLS
+    case DEMUX_PROTO_HLS:
+        HlsClient_Close(pCtx->impl.pHls);
+        break;
+#endif
 #ifdef DEMUX_MP4
     case DEMUX_PROTO_FILE_MP4:
         Mp4Demuxer_Close(pCtx->impl.pMp4);
@@ -326,6 +391,7 @@ VOID Demux_Close(DemuxCtx *pCtx) {
         break;
 #endif
 #ifdef DEMUX_FLV
+    case DEMUX_PROTO_HTTP_FLV:
     case DEMUX_PROTO_FILE_FLV:
         FlvDemuxer_Close(pCtx->impl.pFlv);
         break;
@@ -348,6 +414,14 @@ S32 Demux_GetStreamInfoCtx(DemuxCtx *pCtx, DemuxStreamInfo *pstInfo) {
     case DEMUX_PROTO_RTSP:
         return RtspClient_GetStreamInfo(pCtx->impl.pRtsp, pstInfo);
 #endif
+#ifdef DEMUX_RTMP
+    case DEMUX_PROTO_RTMP:
+        return RtmpClient_GetStreamInfo(pCtx->impl.pRtmp, pstInfo);
+#endif
+#ifdef DEMUX_HLS
+    case DEMUX_PROTO_HLS:
+        return HlsClient_GetStreamInfo(pCtx->impl.pHls, pstInfo);
+#endif
 #ifdef DEMUX_MP4
     case DEMUX_PROTO_FILE_MP4:
         return Mp4Demuxer_GetStreamInfo(pCtx->impl.pMp4, pstInfo);
@@ -357,6 +431,7 @@ S32 Demux_GetStreamInfoCtx(DemuxCtx *pCtx, DemuxStreamInfo *pstInfo) {
         return TsDemuxer_GetStreamInfo(pCtx->impl.pTs, pstInfo);
 #endif
 #ifdef DEMUX_FLV
+    case DEMUX_PROTO_HTTP_FLV:
     case DEMUX_PROTO_FILE_FLV:
         return FlvDemuxer_GetStreamInfo(pCtx->impl.pFlv, pstInfo);
 #endif
@@ -378,6 +453,14 @@ S32 Demux_ReadPacket(DemuxCtx *pCtx, DemuxPacket *pstPkt) {
     case DEMUX_PROTO_RTSP:
         return RtspClient_ReadPacket(pCtx->impl.pRtsp, pstPkt);
 #endif
+#ifdef DEMUX_RTMP
+    case DEMUX_PROTO_RTMP:
+        return RtmpClient_ReadPacket(pCtx->impl.pRtmp, pstPkt);
+#endif
+#ifdef DEMUX_HLS
+    case DEMUX_PROTO_HLS:
+        return HlsClient_ReadPacket(pCtx->impl.pHls, pstPkt);
+#endif
 #ifdef DEMUX_MP4
     case DEMUX_PROTO_FILE_MP4:
         return Mp4Demuxer_ReadPacket(pCtx->impl.pMp4, pstPkt);
@@ -387,6 +470,7 @@ S32 Demux_ReadPacket(DemuxCtx *pCtx, DemuxPacket *pstPkt) {
         return TsDemuxer_ReadPacket(pCtx->impl.pTs, pstPkt);
 #endif
 #ifdef DEMUX_FLV
+    case DEMUX_PROTO_HTTP_FLV:
     case DEMUX_PROTO_FILE_FLV:
         return FlvDemuxer_ReadPacket(pCtx->impl.pFlv, pstPkt);
 #endif
@@ -575,6 +659,9 @@ static S32 demux_deliver_packet(DemuxChn *pChn, const DemuxPacket *pPkt) {
         case DEMUX_CODEC_MJPEG:
             stStream.eCodecType = MPP_STREAM_CODEC_MJPEG;
             break;
+        case DEMUX_CODEC_MPEG4:
+            stStream.eCodecType = MPP_STREAM_CODEC_MPEG4;
+            break;
         default:
             stStream.eCodecType = MPP_STREAM_CODEC_UNKNOWN;
             break;
@@ -671,6 +758,13 @@ static void *demux_thread_proc(void *arg) {
         /* Connect */
         ret = Demux_Open(pChn->pCtx, pChn->stAttr.bPreferTcp, pChn->stAttr.u32OpenTimeoutMs);
         if (ret != 0) {
+            if (demux_is_file(pChn->pCtx)) {
+                DEMUX_LOGE("Channel %d: File open failed (ret=%d)", pChn->s32ChnId, ret);
+                Demux_Destroy(pChn->pCtx);
+                pChn->pCtx = NULL;
+                pChn->s32Stop = 1;
+                break;
+            }
             DEMUX_LOGE("Channel %d: Connect failed (ret=%d), reconnecting in %ums", pChn->s32ChnId, ret,
                 pChn->stAttr.u32ReconnectMs);
             Demux_Destroy(pChn->pCtx);
@@ -681,7 +775,11 @@ static void *demux_thread_proc(void *arg) {
         }
 
         /* Get stream info */
-        Demux_GetStreamInfoCtx(pChn->pCtx, &pChn->stStreamInfo);
+        DemuxStreamInfo streamInfo = {0};
+        Demux_GetStreamInfoCtx(pChn->pCtx, &streamInfo);
+        pthread_mutex_lock(&pChn->lock);
+        pChn->stStreamInfo = streamInfo;
+        pthread_mutex_unlock(&pChn->lock);
 
         BOOL bIsFileProto = demux_is_file(pChn->pCtx);
 
@@ -706,8 +804,11 @@ static void *demux_thread_proc(void *arg) {
 
                 /* Check if packet contains resolution info (parsed from SPS) */
                 if (probePkt.u32Width > 0 && probePkt.u32Height > 0) {
+                    pthread_mutex_lock(&pChn->lock);
+                    pChn->stStreamInfo.eCodecType = probePkt.eCodecType;
                     pChn->stStreamInfo.u32Width = probePkt.u32Width;
                     pChn->stStreamInfo.u32Height = probePkt.u32Height;
+                    pthread_mutex_unlock(&pChn->lock);
                     DEMUX_LOGI("Channel %d: probed resolution %ux%u from packet %d", pChn->s32ChnId, probePkt.u32Width,
                         probePkt.u32Height, probeCount);
 
@@ -752,7 +853,8 @@ static void *demux_thread_proc(void *arg) {
             if (ret == ERR_DEMUX_NO_STREAM) {
                 DEMUX_LOGI("Channel %d: End of stream", pChn->s32ChnId);
                 /* For file-based protocols, exit cleanly on EOF */
-                if (demux_is_file(pChn->pCtx)) {
+                if (demux_is_file(pChn->pCtx) || pChn->pCtx->eProto == DEMUX_PROTO_HLS ||
+                    pChn->pCtx->eProto == DEMUX_PROTO_HTTP_FLV) {
                     demux_deliver_eos(pChn);
                     pChn->s32Stop = 1; /* Signal stop to exit thread */
                 }
@@ -761,6 +863,11 @@ static void *demux_thread_proc(void *arg) {
             if (ret != 0) {
                 if (pChn->s32Stop)
                     break;
+                /* Reconnecting a failed local input would replay its entire prefix. */
+                if (bIsFileProto) {
+                    demux_deliver_eos(pChn);
+                    pChn->s32Stop = 1;
+                }
                 DEMUX_LOGE("Channel %d: Read error (ret=%d)", pChn->s32ChnId, ret);
                 break;
             }
@@ -793,6 +900,13 @@ static void *demux_thread_proc(void *arg) {
             }
 
             if (pkt.pu8Data && pkt.u32Size > 0) {
+                if (pkt.u32Width && pkt.u32Height && !pChn->stStreamInfo.u32Width) {
+                    pthread_mutex_lock(&pChn->lock);
+                    pChn->stStreamInfo.u32Width = pkt.u32Width;
+                    pChn->stStreamInfo.u32Height = pkt.u32Height;
+                    pChn->stStreamInfo.eCodecType = pkt.eCodecType;
+                    pthread_mutex_unlock(&pChn->lock);
+                }
                 demux_deliver_packet(pChn, &pkt);
             }
         }

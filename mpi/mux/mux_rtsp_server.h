@@ -20,6 +20,8 @@
 #ifndef MUX_RTSP_SERVER_H
 #define MUX_RTSP_SERVER_H
 
+#include "rtp-over-rtsp.h"
+#include "rtsp-server.h"
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -37,13 +39,7 @@ extern "C" {
 #define MUX_RTSP_SESSION_ID_LEN 32
 #define MUX_RTSP_SDP_MAX_LEN 4096
 #define MUX_RTSP_RECV_BUF_SIZE 4096
-#define MUX_RTSP_SEND_BUF_SIZE 4096
-#define MUX_SPS_PPS_MAX_SIZE 256
 #define MUX_RTSP_MAX_STREAMS 32
-#define RTP_PACKET_MAX_SIZE 1400
-#define MUX_RTP_MAX_PAYLOAD 1400
-#define RTP_MAX_TRACKS 32
-#define MUX_RTSP_URL_MAX_LEN 256
 
 /* Forward declaration */
 typedef struct _MuxRtspStream MuxRtspStream;
@@ -71,10 +67,12 @@ typedef struct _MuxRtspClient {
     S32 s32Used;
     S32 s32RtspFd;
     struct sockaddr_in stPeerAddr;
-    socklen_t socklen;
     MuxRtspClientState eState;
     BOOL bInterleaved;
-    BOOL bNeedParamInject; /* Need to inject SPS/PPS before first frame */
+    rtsp_server_t *session;
+    struct rtp_over_rtsp_t interleaved;
+    BOOL partial;
+    BOOL waitingForKeyframe;
     U8 u8RtpChannel;
     U8 u8RtcpChannel;
     U16 u16ClientRtpPort;
@@ -85,7 +83,6 @@ typedef struct _MuxRtspClient {
     struct sockaddr_in stClientRtcpAddr;
     CHAR szSessionId[MUX_RTSP_SESSION_ID_LEN];
     CHAR szRecvBuf[MUX_RTSP_RECV_BUF_SIZE];
-    U32 u32RecvLen;
     MuxRtspStream *pStream; /* Stream this client is subscribed to */
     U64 u64Generation; /* Reject stale poll entries after a client slot is reused. */
     MuxRtspTxBuffer *pTxHead;
@@ -101,18 +98,12 @@ struct _MuxRtspStream {
     S32 s32ChnId;
     CHAR szPath[128]; /* e.g., "/live/0" */
     MuxCodecType eCodecType;
-    U32 u32Width;
-    U32 u32Height;
+    U32 fps;
     U32 u32Ssrc;
-    U16 u16Seq;
-    pthread_mutex_t lock; /* Per-stream lock for fine-grained locking */
-    /* SPS/PPS/VPS cache */
-    U8 au8Sps[MUX_SPS_PPS_MAX_SIZE];
-    U32 u32SpsLen;
-    U8 au8Pps[MUX_SPS_PPS_MAX_SIZE];
-    U32 u32PpsLen;
-    U8 au8Vps[MUX_SPS_PPS_MAX_SIZE];
-    U32 u32VpsLen;
+    struct rtsp_muxer_t *muxer;
+    U8 description[4096];
+    S32 descriptionSize;
+    S32 sendError;
     /* Statistics */
     U64 u64TotalPkts;
     U64 u64TotalBytes;
@@ -133,24 +124,7 @@ typedef struct _MuxGlobalRtspServer {
     U32 u32RefCount; /* Reference count for init/deinit */
 } MuxGlobalRtspServer;
 
-/* Legacy structure for backward compatibility (unused fields) */
 typedef struct _MuxRtspServer {
-    S32 s32Running;  /* Deprecated: use global server */
-    S32 s32ListenFd; /* Deprecated */
-    U16 u16ListenPort;
-    CHAR szPath[128];
-    CHAR szHost[64];
-    pthread_t tidAccept;         /* Deprecated */
-    pthread_mutex_t lock;        /* Deprecated */
-    MuxRtspClient astClients[8]; /* Deprecated */
-    U32 u32Ssrc;
-    U16 u16Seq;
-    U8 au8Sps[MUX_SPS_PPS_MAX_SIZE];
-    U32 u32SpsLen;
-    U8 au8Pps[MUX_SPS_PPS_MAX_SIZE];
-    U32 u32PpsLen;
-    U8 au8Vps[MUX_SPS_PPS_MAX_SIZE];
-    U32 u32VpsLen;
     U64 u64TotalPkts;
     U64 u64TotalBytes;
     U32 u32ActiveClients;
@@ -177,10 +151,6 @@ typedef struct _MuxChannel {
 S32 mux_rtsp_server_start(MuxChannel *pstChn);
 VOID mux_rtsp_server_stop(MuxChannel *pstChn);
 S32 mux_rtsp_server_send_packet(MuxChannel *pstChn, const MuxPacket *pstPkt);
-
-/* RTP packetizer */
-S32 mux_rtsp_send_h26x_annexb(MuxRtspServer *pstServer, MuxRtspClient *pstClient, const MuxPacket *pstPkt);
-VOID mux_rtsp_cache_param_sets(MuxRtspServer *pstServer, const MuxPacket *pstPkt);
 
 /* Caller holds the server lock. Deadlines include queueing and partial writes. */
 U64 mux_rtsp_monotonic_ns(VOID);
