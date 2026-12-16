@@ -40,24 +40,55 @@ target_compile_definitions(test_demux_file PRIVATE ${MPP_TEST_COMMON_DEFS})
 target_include_directories(test_demux_file PRIVATE ${MPP_INCLUDE_DIRS})
 target_link_libraries(test_demux_file PRIVATE mpp)
 
+find_package(Python3 COMPONENTS Interpreter QUIET)
+
 # TS demuxer raw dump test - dumps H.264 ES output for offline verification
-add_executable(test_ts_dump test_ts_dump.c)
-target_compile_definitions(test_ts_dump PRIVATE ${MPP_TEST_COMMON_DEFS})
-target_include_directories(test_ts_dump PRIVATE ${MPP_INCLUDE_DIRS}
-    ${CMAKE_SOURCE_DIR}/mpi/demux/container/ts)
-target_link_libraries(test_ts_dump PRIVATE mpp)
+if(DEMUX_BUILD_TS)
+    add_executable(test_ts_dump test_ts_dump.c)
+    target_compile_definitions(test_ts_dump PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_include_directories(test_ts_dump PRIVATE ${MPP_INCLUDE_DIRS}
+        ${CMAKE_SOURCE_DIR}/mpi/demux)
+    target_link_libraries(test_ts_dump PRIVATE mpp)
+endif()
+
+if(DEMUX_BUILD_TS)
+    add_executable(test_ts_roundtrip test_ts_roundtrip.c)
+    target_include_directories(test_ts_roundtrip PRIVATE ${CMAKE_SOURCE_DIR}/mpi/demux ${CMAKE_SOURCE_DIR}/mpi/mux)
+    target_link_libraries(test_ts_roundtrip PRIVATE mpp)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME test_ts_roundtrip
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_ts_roundtrip.py $<TARGET_FILE:test_ts_roundtrip>)
+        set_tests_properties(test_ts_roundtrip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+        set(MPP_TS_UPSTREAM_SAMPLE "" CACHE FILEPATH "Path to media-server/libmpeg/test/fileSequence0.ts")
+        if(MPP_TS_UPSTREAM_SAMPLE)
+            add_test(NAME test_ts_upstream
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_ts_roundtrip.py
+                    $<TARGET_FILE:test_ts_roundtrip> ${MPP_TS_UPSTREAM_SAMPLE})
+            set_tests_properties(test_ts_upstream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        endif()
+    endif()
+endif()
 
 # Optional Matroska packet and seek regression test.
-if(DEMUX_BUILD_MKV)
+if(DEMUX_BUILD_MKV AND DEMUX_BUILD_MP4)
     add_executable(test_demux_mkv test_demux_mkv.c)
     target_include_directories(test_demux_mkv PRIVATE ${MPP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/mpi/demux)
-    target_link_libraries(test_demux_mkv PRIVATE mpp mpp_demux_ffmpeg)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    target_link_libraries(test_demux_mkv PRIVATE mpp)
     if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME test_demux_mkv
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_demux_mkv.py $<TARGET_FILE:test_demux_mkv>)
         set_tests_properties(test_demux_mkv PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
+endif()
+
+if(DEMUX_BUILD_RTMP AND DEMUX_BUILD_HLS AND DEMUX_BUILD_TS AND DEMUX_BUILD_FLV AND DEMUX_BUILD_MP4
+   AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(test_media_network test_media_network.c)
+    target_include_directories(test_media_network PRIVATE ${CMAKE_SOURCE_DIR}/mpi/demux ${CMAKE_SOURCE_DIR}/mpi/mux)
+    target_link_libraries(test_media_network PRIVATE mpp ms_rtmp ms_flv)
+    add_test(NAME test_media_network COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_media_network.py
+        $<TARGET_FILE:test_media_network> $<$<BOOL:${DEMUX_BUILD_RTSP}>:--rtsp>)
+    set_tests_properties(test_media_network PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 # DEMUX seek regression test (low-level demux API)
@@ -68,18 +99,29 @@ target_include_directories(test_demux_seek PRIVATE ${MPP_INCLUDE_DIRS}
 target_link_libraries(test_demux_seek PRIVATE mpp)
 
 # Hardware-independent MP4 sample-reader allocation regression.
-add_executable(test_mp4_read_buffer test_mp4_read_buffer.c)
-target_compile_definitions(test_mp4_read_buffer PRIVATE ${MPP_TEST_COMMON_DEFS})
-target_include_directories(test_mp4_read_buffer PRIVATE ${MPP_INCLUDE_DIRS})
-target_link_libraries(test_mp4_read_buffer PRIVATE mpp)
-add_test(NAME test_mp4_read_buffer COMMAND $<TARGET_FILE:test_mp4_read_buffer>)
+if(DEMUX_BUILD_MP4)
+    add_executable(test_mp4_read_buffer test_mp4_read_buffer.c)
+    target_compile_definitions(test_mp4_read_buffer PRIVATE ${MPP_TEST_COMMON_DEFS})
+    target_include_directories(test_mp4_read_buffer PRIVATE ${MPP_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/mpi/demux)
+    target_link_libraries(test_mp4_read_buffer PRIVATE mpp ms_mov ms_flv ms_rtsp)
+    add_test(NAME test_mp4_read_buffer COMMAND $<TARGET_FILE:test_mp4_read_buffer>)
+endif()
+
+if(DEMUX_BUILD_MP4 AND DEMUX_BUILD_FLV AND DEMUX_BUILD_MKV AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(test_media_files test_media_files.c)
+    target_include_directories(test_media_files PRIVATE ${CMAKE_SOURCE_DIR}/mpi/demux ${CMAKE_SOURCE_DIR}/mpi/mux)
+    target_link_libraries(test_media_files PRIVATE mpp)
+    add_test(NAME test_media_files COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_media_files.py
+        $<TARGET_FILE:test_media_files>)
+    set_tests_properties(test_media_files PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
 
 # MUX shared Annex-B helpers regression test.
 add_executable(test_mux_common test_mux_common.c)
 target_compile_definitions(test_mux_common PRIVATE ${MPP_TEST_COMMON_DEFS})
 target_include_directories(test_mux_common PRIVATE ${MPP_INCLUDE_DIRS}
     ${CMAKE_SOURCE_DIR}/mpi/mux)
-target_link_libraries(test_mux_common PRIVATE mpp)
+target_link_libraries(test_mux_common PRIVATE mpp ms_flv)
 add_test(NAME test_mux_common COMMAND $<TARGET_FILE:test_mux_common>)
 
 add_executable(test_mux_socket_disconnect
@@ -325,7 +367,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test_log_fixture log/test_log_fixture.c)
     target_include_directories(test_log_fixture PRIVATE ${MPP_INCLUDE_DIRS})
     target_link_libraries(test_log_fixture PRIVATE mpp)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME test_log_syslog COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/log/test_log_syslog.py
