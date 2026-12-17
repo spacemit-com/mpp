@@ -76,6 +76,8 @@ BOOL fake_wait_idle(AioAlDir eDir);
 
 /* Analog control of the fake card: on by default, range -20..30 dB. */
 VOID fake_set_mixer(BOOL bEnabled, S32 s32MinGain, S32 s32MaxGain);
+/* Whether the mixer element has a mute switch (default yes). */
+VOID fake_set_mixer_switch(BOOL bPresent);
 BOOL fake_mixer_mute(AioAlDir eDir);
 S32 fake_mixer_gain(AioAlDir eDir);
 

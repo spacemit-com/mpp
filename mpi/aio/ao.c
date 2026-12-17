@@ -1628,6 +1628,7 @@ S32 AO_GetEvent(AO_DEV AoDev, AudioEventS *pstEvent, S32 s32MilliSec) {
 static U32 ao_caps_build(const AoDevCtx *pstDev, AudioControlCapsS *pstCaps, U32 u32Capacity) {
     AudioControlCapsS astCaps[6];
     AudioAnalogGainS stRange;
+    BOOL bHwMute = MPP_FALSE;
     U32 u32Cnt = 0;
     U32 i;
 
@@ -1687,7 +1688,8 @@ static U32 ao_caps_build(const AoDevCtx *pstDev, AudioControlCapsS *pstCaps, U32
         astCaps[u32Cnt].bWritable = MPP_TRUE;
         astCaps[u32Cnt].bRuntimeWritable = MPP_TRUE;
         u32Cnt++;
-        if (g_stAo.pstOps->mixer_get_mute != NULL && g_stAo.pstOps->mixer_set_mute != NULL) {
+        if (g_stAo.pstOps->mixer_get_mute != NULL && g_stAo.pstOps->mixer_set_mute != NULL &&
+            g_stAo.pstOps->mixer_get_mute((S32)ao_dev_card(pstDev), AIO_AL_DIR_PLAYBACK, &bHwMute) == AIO_AL_OK) {
             astCaps[u32Cnt].eControlId = AUDIO_CTRL_HW_MUTE;
             astCaps[u32Cnt].eUnit = AUDIO_UNIT_BOOL;
             astCaps[u32Cnt].s32MinValue = 0;

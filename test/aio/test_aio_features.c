@@ -378,6 +378,17 @@ static void test_ai_events(void) {
     ai_down();
 }
 
+static BOOL caps_have(const AudioControlCapsS *pstCaps, U32 u32Count, AudioControlId eId) {
+    U32 i;
+
+    for (i = 0; i < u32Count; i++) {
+        if (pstCaps[i].eControlId == eId)
+            return MPP_TRUE;
+    }
+
+    return MPP_FALSE;
+}
+
 static void test_ai_analog_gain(void) {
     AudioAnalogGainS stGain;
     AudioControlCapsS astCaps[8];
@@ -401,6 +412,14 @@ static void test_ai_analog_gain(void) {
             bFound = MPP_TRUE;
     }
     REQUIRE(bFound);
+    REQUIRE(caps_have(astCaps, u32Count, AUDIO_CTRL_HW_MUTE));
+
+    /* A volume control without a mute switch: no HW_MUTE in the caps. */
+    fake_set_mixer_switch(MPP_FALSE);
+    REQUIRE_EQ(AI_QueryControlCaps(0, astCaps, 8, &u32Count), SYS_ERR_OK);
+    REQUIRE(caps_have(astCaps, u32Count, AUDIO_CTRL_HW_GAIN_DB));
+    REQUIRE(!caps_have(astCaps, u32Count, AUDIO_CTRL_HW_MUTE));
+    fake_set_mixer_switch(MPP_TRUE);
 
     fake_set_mixer(MPP_FALSE, 0, 0);
     REQUIRE_EQ(AI_SetAnalogGain(0, &stGain), SYS_ERR_NOT_FOUND);
@@ -764,7 +783,8 @@ static void test_ao_params_map_fd(void) {
 static void test_ao_vqe_and_analog(void) {
     AoVqeConfigS stVqe;
     AudioAnalogGainS stGain;
-    U32 i;
+    AudioControlCapsS astCaps[8];
+    U32 u32Count = 0, i;
 
     REQUIRE_EQ(ao_up(1), SYS_ERR_OK);
     memset(&stVqe, 0, sizeof(stVqe));
@@ -793,6 +813,15 @@ static void test_ao_vqe_and_analog(void) {
     stGain.s32LeftValue = -3;
     REQUIRE_EQ(AO_SetAnalogGain(0, &stGain), SYS_ERR_OK);
     REQUIRE_EQ(fake_mixer_gain(AIO_AL_DIR_PLAYBACK), -3);
+
+    REQUIRE_EQ(AO_QueryControlCaps(0, astCaps, 8, &u32Count), SYS_ERR_OK);
+    REQUIRE(caps_have(astCaps, u32Count, AUDIO_CTRL_HW_GAIN_DB));
+    REQUIRE(caps_have(astCaps, u32Count, AUDIO_CTRL_HW_MUTE));
+    fake_set_mixer_switch(MPP_FALSE);
+    REQUIRE_EQ(AO_QueryControlCaps(0, astCaps, 8, &u32Count), SYS_ERR_OK);
+    REQUIRE(caps_have(astCaps, u32Count, AUDIO_CTRL_HW_GAIN_DB));
+    REQUIRE(!caps_have(astCaps, u32Count, AUDIO_CTRL_HW_MUTE));
+    fake_set_mixer_switch(MPP_TRUE);
     ao_down();
 }
 

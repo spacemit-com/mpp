@@ -1574,6 +1574,7 @@ static U32 ai_caps_build(const AiDevCtx *pstDev, AudioControlCapsS *pstCaps, U32
     AudioControlCapsS astCaps[6];
     U32 u32Cnt = 0;
     AudioAnalogGainS stRange;
+    BOOL bHwMute = MPP_FALSE;
 
     memset(astCaps, 0, sizeof(astCaps));
     astCaps[u32Cnt].eControlId = AUDIO_CTRL_MASTER_VOLUME_DB;
@@ -1610,7 +1611,8 @@ static U32 ai_caps_build(const AiDevCtx *pstDev, AudioControlCapsS *pstCaps, U32
             astCaps[u32Cnt].bRuntimeWritable = MPP_TRUE;
             u32Cnt++;
         }
-        if (g_stAi.pstOps->mixer_get_mute != NULL && g_stAi.pstOps->mixer_set_mute != NULL) {
+        if (g_stAi.pstOps->mixer_get_mute != NULL && g_stAi.pstOps->mixer_set_mute != NULL &&
+            g_stAi.pstOps->mixer_get_mute((S32)ai_dev_card(pstDev), AIO_AL_DIR_CAPTURE, &bHwMute) == AIO_AL_OK) {
             astCaps[u32Cnt].eControlId = AUDIO_CTRL_HW_MUTE;
             astCaps[u32Cnt].eUnit = AUDIO_UNIT_BOOL;
             astCaps[u32Cnt].s32MinValue = 0;

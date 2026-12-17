@@ -65,6 +65,7 @@ static S32 g_as32MixMin[2] = {-20, -20};
 static S32 g_as32MixMax[2] = {30, 30};
 static S32 g_as32MixGain[2];
 static BOOL g_abMixMute[2];
+static BOOL g_bMixSwitch = MPP_TRUE;
 
 static VOID fake_once(VOID) {
     aio_cond_init(&g_stCond);
@@ -99,6 +100,13 @@ VOID fake_set_mixer(BOOL bEnabled, S32 s32MinGain, S32 s32MaxGain) {
         g_as32MixGain[i] = 0;
         g_abMixMute[i] = MPP_FALSE;
     }
+    g_bMixSwitch = MPP_TRUE;
+    pthread_mutex_unlock(&g_stLock);
+}
+
+VOID fake_set_mixer_switch(BOOL bPresent) {
+    pthread_mutex_lock(&g_stLock);
+    g_bMixSwitch = bPresent;
     pthread_mutex_unlock(&g_stLock);
 }
 
@@ -155,6 +163,7 @@ VOID fake_reset(VOID) {
     g_bCapTsValid = MPP_TRUE;
     g_s64CapTsOffsetNs = 0;
     g_bMixerEnabled = MPP_TRUE;
+    g_bMixSwitch = MPP_TRUE;
     for (i = 0; i < 2; i++) {
         g_as32MixMin[i] = -20;
         g_as32MixMax[i] = 30;
@@ -647,21 +656,31 @@ static S32 fake_mixer_set_gain(S32 s32Card, AioAlDir eDir, const AudioAnalogGain
 }
 
 static S32 fake_mixer_get_mute(S32 s32Card, AioAlDir eDir, BOOL *pbMute) {
+    S32 ret = AIO_AL_OK;
+
     (VOID)s32Card;
     pthread_mutex_lock(&g_stLock);
-    *pbMute = g_abMixMute[eDir];
+    if (!g_bMixerEnabled || !g_bMixSwitch)
+        ret = AIO_AL_ERR_UNSUP;
+    else
+        *pbMute = g_abMixMute[eDir];
     pthread_mutex_unlock(&g_stLock);
 
-    return AIO_AL_OK;
+    return ret;
 }
 
 static S32 fake_mixer_set_mute(S32 s32Card, AioAlDir eDir, BOOL bMute) {
+    S32 ret = AIO_AL_OK;
+
     (VOID)s32Card;
     pthread_mutex_lock(&g_stLock);
-    g_abMixMute[eDir] = bMute ? MPP_TRUE : MPP_FALSE;
+    if (!g_bMixerEnabled || !g_bMixSwitch)
+        ret = AIO_AL_ERR_UNSUP;
+    else
+        g_abMixMute[eDir] = bMute ? MPP_TRUE : MPP_FALSE;
     pthread_mutex_unlock(&g_stLock);
 
-    return AIO_AL_OK;
+    return ret;
 }
 
 static const AioAlOps g_stFakeOps = {

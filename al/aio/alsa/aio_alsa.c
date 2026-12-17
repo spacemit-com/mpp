@@ -578,6 +578,16 @@ static S32 alsa_mixer_set_gain(S32 s32Card, AioAlDir eDir, const AudioAnalogGain
     return AIO_AL_OK;
 }
 
+/* Does the element that carries the volume also have a mute switch? */
+static BOOL alsa_mixer_has_switch(snd_mixer_elem_t *pstElem, AioAlDir eDir) {
+    return (eDir == AIO_AL_DIR_CAPTURE ? snd_mixer_selem_has_capture_switch(pstElem) :
+        snd_mixer_selem_has_playback_switch(pstElem)) != 0;
+}
+
+/*
+ * Both mute ops return AIO_AL_ERR_UNSUP when the volume element has no switch,
+ * so that a card with a volume control only never reports a mute it cannot do.
+ */
 static S32 alsa_mixer_get_mute(S32 s32Card, AioAlDir eDir, BOOL *pbMute) {
     snd_mixer_elem_t *pstElem;
     snd_mixer_t *pstMixer;
@@ -587,6 +597,10 @@ static S32 alsa_mixer_get_mute(S32 s32Card, AioAlDir eDir, BOOL *pbMute) {
     err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
     if (err != AIO_AL_OK)
         return err;
+    if (!alsa_mixer_has_switch(pstElem, eDir)) {
+        snd_mixer_close(pstMixer);
+        return AIO_AL_ERR_UNSUP;
+    }
     err = eDir == AIO_AL_DIR_CAPTURE ?
         snd_mixer_selem_get_capture_switch(pstElem, SND_MIXER_SCHN_FRONT_LEFT, &iVal) :
         snd_mixer_selem_get_playback_switch(pstElem, SND_MIXER_SCHN_FRONT_LEFT, &iVal);
@@ -607,15 +621,17 @@ static S32 alsa_mixer_set_mute(S32 s32Card, AioAlDir eDir, BOOL bMute) {
     err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
     if (err != AIO_AL_OK)
         return err;
+    if (!alsa_mixer_has_switch(pstElem, eDir)) {
+        snd_mixer_close(pstMixer);
+        return AIO_AL_ERR_UNSUP;
+    }
     for (ch = SND_MIXER_SCHN_FRONT_LEFT; ch <= SND_MIXER_SCHN_LAST; ch++) {
         if (eDir == AIO_AL_DIR_CAPTURE) {
-            if (!snd_mixer_selem_has_capture_switch(pstElem) ||
-                !snd_mixer_selem_has_capture_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
+            if (!snd_mixer_selem_has_capture_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
                 continue;
             err = snd_mixer_selem_set_capture_switch(pstElem, (snd_mixer_selem_channel_id_t)ch, iVal);
         } else {
-            if (!snd_mixer_selem_has_playback_switch(pstElem) ||
-                !snd_mixer_selem_has_playback_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
+            if (!snd_mixer_selem_has_playback_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
                 continue;
             err = snd_mixer_selem_set_playback_switch(pstElem, (snd_mixer_selem_channel_id_t)ch, iVal);
         }

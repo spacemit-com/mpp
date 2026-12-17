@@ -114,6 +114,7 @@ typedef struct _AioAlOps {
     S32 (*mixer_get_range)(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstRange);
     S32 (*mixer_get_gain)(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstGain);
     S32 (*mixer_set_gain)(S32 s32Card, AioAlDir eDir, const AudioAnalogGainS *pstGain);
+    /* AIO_AL_ERR_UNSUP when the control carrying the volume has no mute switch. */
     S32 (*mixer_get_mute)(S32 s32Card, AioAlDir eDir, BOOL *pbMute);
     S32 (*mixer_set_mute)(S32 s32Card, AioAlDir eDir, BOOL bMute);
 } AioAlOps;
