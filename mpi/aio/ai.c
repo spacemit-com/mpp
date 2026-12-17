@@ -418,13 +418,13 @@ static VOID ai_chn_save(AiChnCtx *pstChn, const U8 *pu8Data, U32 u32Len) {
  * Turn one device period into the channel output: VQE on the input
  * channels, then the channel map, track mode and the device volume.
  */
-static VOID ai_chn_format(AiChnCtx *pstChn, const U8 *pu8Pcm, const float *pfSamples, float fGain, U8 *pu8Dst) {
+static VOID ai_chn_format(AiChnCtx *pstChn, const U8 *pu8Pcm, const float *pfSamples, float fGain,
+    AudioTrackMode eTrack, U8 *pu8Dst) {
     const U32 u32Frames = pstChn->u32OutFrames;
     const U32 u32Ch = pstChn->u32Channels;
     const U32 u32OutCh = pstChn->u32OutChannels;
     BOOL bVqe = pstChn->bVqeBuilt && pstChn->astVqe[0].bEnabled;
     BOOL bMap = pstChn->u32MapCount != 0;
-    AudioTrackMode eTrack = g_stAi.astDev[pstChn->u32DevId].eTrackMode;
     float *pfOut = pstChn->pfProc;
     U32 i, c;
 
@@ -479,16 +479,19 @@ static VOID ai_chn_emit(AiChnCtx *pstChn, const U8 *pu8Pcm, const float *pfSampl
     U32 u32Slot = ai_pool_get_slot(pstChn);
     U32 u32Seq = pstChn->u32Seq++;
     AiSlot *pstSlot;
+    AudioTrackMode eTrack;
     U8 *pu8Dst;
     float fGain;
 
     if (u32Slot == AI_SLOT_INVALID)
         return;
     pu8Dst = pstPool->pu8Mem + (size_t)u32Slot * pstPool->u32SlotBytes;
+    /* Gain and track mode are written under stGainLock: take one snapshot. */
     pthread_mutex_lock(&g_stAi.astDev[pstChn->u32DevId].stGainLock);
     fGain = g_stAi.astDev[pstChn->u32DevId].fGain;
+    eTrack = g_stAi.astDev[pstChn->u32DevId].eTrackMode;
     pthread_mutex_unlock(&g_stAi.astDev[pstChn->u32DevId].stGainLock);
-    ai_chn_format(pstChn, pu8Pcm, pfSamples, fGain, pu8Dst);
+    ai_chn_format(pstChn, pu8Pcm, pfSamples, fGain, eTrack, pu8Dst);
     ai_chn_save(pstChn, pu8Dst, pstPool->u32SlotBytes);
 
     pstSlot = &pstPool->pstSlots[u32Slot];
@@ -787,6 +790,7 @@ static VOID ai_dev_reset_cfg(AiDevCtx *pstDev) {
     pstDev->bMicSet = MPP_FALSE;
     memset(&pstDev->stAttr, 0, sizeof(pstDev->stAttr));
     memset(&pstDev->stMic, 0, sizeof(pstDev->stMic));
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->s32VolumeDb = 0;
     pstDev->bMute = MPP_FALSE;
     memset(&pstDev->stFade, 0, sizeof(pstDev->stFade));
@@ -795,6 +799,7 @@ static VOID ai_dev_reset_cfg(AiDevCtx *pstDev) {
     pstDev->fGainTarget = 1.0f;
     pstDev->fGainStep = 0.0f;
     pstDev->u32GainLeft = 0;
+    pthread_mutex_unlock(&pstDev->stGainLock);
     for (c = 0; c < AI_MAX_CHN_NUM; c++) {
         AiChnCtx *pstChn = &pstDev->astChn[c];
 
@@ -1762,7 +1767,9 @@ S32 AI_SetVolume(AI_DEV AiDev, S32 s32VolumeDb) {
     if (ret != SYS_ERR_OK)
         return ret;
     pstDev = &g_stAi.astDev[AiDev];
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->s32VolumeDb = s32VolumeDb;
+    pthread_mutex_unlock(&pstDev->stGainLock);
     ai_dev_gain_target(pstDev, 0);
 
     AI_CTL_LEAVE(SYS_ERR_OK);
@@ -1773,7 +1780,9 @@ S32 AI_GetVolume(AI_DEV AiDev, S32 *ps32VolumeDb) {
     AI_CHECK_DEV(AiDev);
     AI_CHECK_POINTER(ps32VolumeDb);
     pthread_once(&g_stAiOnce, ai_init_once);
+    pthread_mutex_lock(&g_stAi.astDev[AiDev].stGainLock);
     *ps32VolumeDb = g_stAi.astDev[AiDev].s32VolumeDb;
+    pthread_mutex_unlock(&g_stAi.astDev[AiDev].stGainLock);
 
     return SYS_ERR_OK;
 }
@@ -1827,6 +1836,7 @@ S32 AI_SetMute(AI_DEV AiDev, BOOL bEnable, const AudioFadeS *pstFade) {
     if (ret != SYS_ERR_OK)
         return ret;
     pstDev = &g_stAi.astDev[AiDev];
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->bMute = bEnable ? MPP_TRUE : MPP_FALSE;
     if (pstFade != NULL) {
         pstDev->stFade = *pstFade;
@@ -1836,6 +1846,7 @@ S32 AI_SetMute(AI_DEV AiDev, BOOL bEnable, const AudioFadeS *pstFade) {
     } else {
         memset(&pstDev->stFade, 0, sizeof(pstDev->stFade));
     }
+    pthread_mutex_unlock(&pstDev->stGainLock);
     ai_dev_gain_target(pstDev, u32Fade);
 
     AI_CTL_LEAVE(SYS_ERR_OK);
@@ -1849,9 +1860,11 @@ S32 AI_GetMute(AI_DEV AiDev, BOOL *pbEnable, AudioFadeS *pstFade) {
     AI_CHECK_POINTER(pbEnable);
     pthread_once(&g_stAiOnce, ai_init_once);
     pstDev = &g_stAi.astDev[AiDev];
+    pthread_mutex_lock(&pstDev->stGainLock);
     *pbEnable = pstDev->bMute;
     if (pstFade != NULL)
         *pstFade = pstDev->stFade;
+    pthread_mutex_unlock(&pstDev->stGainLock);
 
     return SYS_ERR_OK;
 }
@@ -1878,7 +1891,9 @@ S32 AI_SetTrackMode(AI_DEV AiDev, AudioTrackMode eTrackMode) {
             }
         }
     }
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->eTrackMode = eTrackMode;
+    pthread_mutex_unlock(&pstDev->stGainLock);
 
     AI_CTL_LEAVE(SYS_ERR_OK);
 }
@@ -1888,7 +1903,9 @@ S32 AI_GetTrackMode(AI_DEV AiDev, AudioTrackMode *peTrackMode) {
     AI_CHECK_DEV(AiDev);
     AI_CHECK_POINTER(peTrackMode);
     pthread_once(&g_stAiOnce, ai_init_once);
+    pthread_mutex_lock(&g_stAi.astDev[AiDev].stGainLock);
     *peTrackMode = g_stAi.astDev[AiDev].eTrackMode;
+    pthread_mutex_unlock(&g_stAi.astDev[AiDev].stGainLock);
 
     return SYS_ERR_OK;
 }

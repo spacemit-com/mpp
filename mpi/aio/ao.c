@@ -511,8 +511,12 @@ static S32 ao_dev_prefill(AoDevCtx *pstDev) {
     return pstOps->pcm_start(pstDev->pstPcm);
 }
 
-/* Advance the device volume/mute ramp by one playback period. */
-static float ao_dev_gain_step(AoDevCtx *pstDev) {
+/*
+ * Advance the device volume/mute ramp by one playback period and take the
+ * track mode for that period. Volume, mute, fade and track mode are written
+ * under stGainLock, so one period sees one consistent snapshot.
+ */
+static float ao_dev_gain_step(AoDevCtx *pstDev, AudioTrackMode *peTrack) {
     float fGain;
 
     pthread_mutex_lock(&pstDev->stGainLock);
@@ -522,6 +526,7 @@ static float ao_dev_gain_step(AoDevCtx *pstDev) {
             pstDev->fGain = pstDev->fGainTarget;
     }
     fGain = pstDev->fGain;
+    *peTrack = pstDev->eTrackMode;
     pthread_mutex_unlock(&pstDev->stGainLock);
 
     return fGain;
@@ -675,7 +680,8 @@ static VOID *ao_playback_thread(VOID *pArg) {
             continue;
         }
 
-        float fGain = ao_dev_gain_step(pstDev);
+        AudioTrackMode eTrack;
+        float fGain = ao_dev_gain_step(pstDev, &eTrack);
         U32 u32Enabled = 0;
         S32 s32Single = -1;
         BOOL bDirect = MPP_FALSE;
@@ -688,7 +694,7 @@ static VOID *ao_playback_thread(VOID *pArg) {
             }
             pthread_mutex_unlock(&pstDev->astChn[c].stLock);
         }
-        if (u32Enabled == 1 && fGain == 1.0f && pstDev->eTrackMode == AUDIO_TRACK_NORMAL) {
+        if (u32Enabled == 1 && fGain == 1.0f && eTrack == AUDIO_TRACK_NORMAL) {
             AoChnCtx *pstChn = &pstDev->astChn[s32Single];
 
             pthread_mutex_lock(&pstChn->stLock);
@@ -720,7 +726,7 @@ static VOID *ao_playback_thread(VOID *pArg) {
                 pthread_mutex_unlock(&pstChn->stLock);
             }
 
-            aio_track_apply(pstDev->eTrackMode, pstDev->pfMix, u32Period, u32Ch);
+            aio_track_apply(eTrack, pstDev->pfMix, u32Period, u32Ch);
             if (fGain != 1.0f) {
                 U32 i;
 
@@ -848,6 +854,7 @@ static VOID ao_dev_reset_cfg(AoDevCtx *pstDev) {
     pstDev->bSpkSet = MPP_FALSE;
     memset(&pstDev->stAttr, 0, sizeof(pstDev->stAttr));
     memset(&pstDev->stSpk, 0, sizeof(pstDev->stSpk));
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->s32VolumeDb = 0;
     pstDev->bMute = MPP_FALSE;
     memset(&pstDev->stFade, 0, sizeof(pstDev->stFade));
@@ -856,6 +863,7 @@ static VOID ao_dev_reset_cfg(AoDevCtx *pstDev) {
     pstDev->fGainTarget = 1.0f;
     pstDev->fGainStep = 0.0f;
     pstDev->u32GainLeft = 0;
+    pthread_mutex_unlock(&pstDev->stGainLock);
     pstDev->u64WrittenFrames = 0;
     pstDev->u64PlayedFrames = 0;
     pstDev->bDelayValid = MPP_FALSE;
@@ -2271,7 +2279,9 @@ S32 AO_SetVolume(AO_DEV AoDev, S32 s32VolumeDb) {
     if (ret != SYS_ERR_OK)
         return ret;
     pstDev = &g_stAo.astDev[AoDev];
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->s32VolumeDb = s32VolumeDb;
+    pthread_mutex_unlock(&pstDev->stGainLock);
     ao_dev_gain_target(pstDev, 0);
 
     AO_CTL_LEAVE(SYS_ERR_OK);
@@ -2282,7 +2292,9 @@ S32 AO_GetVolume(AO_DEV AoDev, S32 *ps32VolumeDb) {
     AO_CHECK_DEV(AoDev);
     AO_CHECK_POINTER(ps32VolumeDb);
     pthread_once(&g_stAoOnce, ao_init_once);
+    pthread_mutex_lock(&g_stAo.astDev[AoDev].stGainLock);
     *ps32VolumeDb = g_stAo.astDev[AoDev].s32VolumeDb;
+    pthread_mutex_unlock(&g_stAo.astDev[AoDev].stGainLock);
 
     return SYS_ERR_OK;
 }
@@ -2336,6 +2348,7 @@ S32 AO_SetMute(AO_DEV AoDev, BOOL bEnable, const AudioFadeS *pstFade) {
     if (ret != SYS_ERR_OK)
         return ret;
     pstDev = &g_stAo.astDev[AoDev];
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->bMute = bEnable ? MPP_TRUE : MPP_FALSE;
     if (pstFade != NULL) {
         pstDev->stFade = *pstFade;
@@ -2344,6 +2357,7 @@ S32 AO_SetMute(AO_DEV AoDev, BOOL bEnable, const AudioFadeS *pstFade) {
     } else {
         memset(&pstDev->stFade, 0, sizeof(pstDev->stFade));
     }
+    pthread_mutex_unlock(&pstDev->stGainLock);
     ao_dev_gain_target(pstDev, u32Fade);
 
     AO_CTL_LEAVE(SYS_ERR_OK);
@@ -2357,9 +2371,11 @@ S32 AO_GetMute(AO_DEV AoDev, BOOL *pbEnable, AudioFadeS *pstFade) {
     AO_CHECK_POINTER(pbEnable);
     pthread_once(&g_stAoOnce, ao_init_once);
     pstDev = &g_stAo.astDev[AoDev];
+    pthread_mutex_lock(&pstDev->stGainLock);
     *pbEnable = pstDev->bMute;
     if (pstFade != NULL)
         *pstFade = pstDev->stFade;
+    pthread_mutex_unlock(&pstDev->stGainLock);
 
     return SYS_ERR_OK;
 }
@@ -2386,7 +2402,9 @@ S32 AO_SetTrackMode(AO_DEV AoDev, AudioTrackMode eTrackMode) {
             }
         }
     }
+    pthread_mutex_lock(&pstDev->stGainLock);
     pstDev->eTrackMode = eTrackMode;
+    pthread_mutex_unlock(&pstDev->stGainLock);
 
     AO_CTL_LEAVE(SYS_ERR_OK);
 }
@@ -2396,7 +2414,9 @@ S32 AO_GetTrackMode(AO_DEV AoDev, AudioTrackMode *peTrackMode) {
     AO_CHECK_DEV(AoDev);
     AO_CHECK_POINTER(peTrackMode);
     pthread_once(&g_stAoOnce, ao_init_once);
+    pthread_mutex_lock(&g_stAo.astDev[AoDev].stGainLock);
     *peTrackMode = g_stAo.astDev[AoDev].eTrackMode;
+    pthread_mutex_unlock(&g_stAo.astDev[AoDev].stGainLock);
 
     return SYS_ERR_OK;
 }
