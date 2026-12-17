@@ -182,8 +182,9 @@ AO_EnableReSmp(0, 0, AUDIO_SAMPLE_RATE_16000); /* 该通道接收 16 kHz 的帧 
   0 表示默认值 4。`eDropPolicy` 选丢最旧还是丢最新。
 - 通道映射 `as32ChannelMap` 把输出声道 i 映射到输入声道 `as32ChannelMap[i]`，-1 表示静音，
   允许重复。要求设备声道模式与映射数量一致，且声道模式为 `NORMAL`。
-- `AI_GetFd` / `AO_GetFd` 返回框架持有的事件 fd：AI 在“有帧可取”时可读，AO 在“队列有空位”时可写，
-  用于 select/poll/epoll；不要关闭或读取，数据路径仍用 `GetFrame` / `SendFrame`。
+- `AI_GetFd` / `AO_GetFd` 返回框架持有的事件 fd：AI 在“有帧可取”时可读，AO 在“发送队列有空位”时可读
+  （两者都是电平语义：取空/送满后立即变为不可读），用 `POLLIN` 等待，适用于 select/poll/epoll；
+  不要关闭或读取，数据路径仍用 `GetFrame` / `SendFrame`（`AIO_NO_BLOCK`）。
 - `AI_GetEventFd` / `AO_GetEventFd` 是设备事件队列的 fd，用 `GetEvent` 取事件（XRUN、设备丢失、
   排空完成等）；队列满时丢最旧的事件，序号会留下缺口。
 - `AI_SaveFile` 把通道 PCM 原样写入文件（调试用），达到 `u32FileSize` 后自动停止。

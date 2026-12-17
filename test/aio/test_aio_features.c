@@ -210,6 +210,13 @@ static void test_ai_map_and_gain(void) {
     REQUIRE_EQ(frame_s16(&stFrame, 0, 0), 16384);
     REQUIRE_EQ(frame_s16(&stFrame, 0, 1), 8192);
     REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, NULL), SYS_ERR_OK);
+    /* Taking the only queued frame makes the fd quiet again. */
+    REQUIRE(poll(&stPoll, 1, 0) == 0);
+    REQUIRE(fake_capture_advance(1));
+    REQUIRE(poll(&stPoll, 1, 0) == 1);
+    REQUIRE_EQ(AI_GetFrame(0, 0, &stFrame, NULL, AIO_NO_BLOCK), SYS_ERR_OK);
+    REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, NULL), SYS_ERR_OK);
+    REQUIRE(poll(&stPoll, 1, 0) == 0);
 
     /* -6 dB scales both channels. */
     REQUIRE_EQ(AI_SetVolume(0, -6), SYS_ERR_OK);
@@ -505,6 +512,55 @@ static void test_ao_drain_eos(void) {
     ao_down();
 }
 
+typedef struct _SendArg {
+    pthread_t stThread;
+    atomic_int iTid;
+    S32 s32Ret;
+} SendArg;
+
+static void *blocked_send_thread(void *pArg) {
+    SendArg *pstArg = (SendArg *)pArg;
+
+    atomic_store(&pstArg->iTid, test_gettid());
+    pstArg->s32Ret = send_dc(0, 1, 7000, 3000);
+    return NULL;
+}
+
+/*
+ * A sender asleep on a full queue when the input is closed (end of stream or
+ * drain) is refused once it wakes up; it must not queue behind the close.
+ */
+static void test_ao_send_after_close(void) {
+    AoChnStateS stStat;
+    SendArg stSend;
+    U32 u32Pass;
+
+    REQUIRE_EQ(ao_up(1), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+    for (u32Pass = 0; u32Pass < 2; u32Pass++) {
+        while (send_dc(0, 1, 1000, AIO_NO_BLOCK) == SYS_ERR_OK) {
+        }
+        stSend.s32Ret = 12345;
+        atomic_store(&stSend.iTid, 0);
+        REQUIRE(pthread_create(&stSend.stThread, NULL, blocked_send_thread, &stSend) == 0);
+        REQUIRE(test_wait_blocked(&stSend.iTid));
+        if (u32Pass == 0)
+            REQUIRE_EQ(AO_SendEndOfStream(0, 0, MPP_FALSE), SYS_ERR_OK);
+        else
+            REQUIRE_EQ(AO_DrainChn(0, 0, AIO_NO_BLOCK), SYS_ERR_TIMEOUT);
+        REQUIRE(fake_playback_advance(1));
+        pthread_join(stSend.stThread, NULL);
+        REQUIRE_EQ(stSend.s32Ret, SYS_ERR_BUSY);
+        /* Let it all play out; the next pass starts from an empty queue. */
+        REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
+        REQUIRE(fake_playback_advance(stStat.u32ChnTotalNum + FRM_NUM + 2));
+        REQUIRE_EQ(AO_DrainChn(0, 0, AIO_NO_BLOCK), SYS_ERR_OK);
+        REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
+        REQUIRE_EQ(stStat.u32ChnBusyNum, 0);
+    }
+    ao_down();
+}
+
 /*
  * A drain that is waiting when the channel is disabled is aborted, even if
  * the channel is enabled again before the waiter gets to run: re-enabling
@@ -664,14 +720,24 @@ static void test_ao_params_map_fd(void) {
     REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
     REQUIRE_EQ(stStat.u32ChnTotalNum, 1);
 
-    /* The writable fd wakes once the device takes a frame. */
+    /*
+     * The fd is readable exactly while the send queue has space: at once on
+     * an empty channel, not when the queue is full, again once the device
+     * takes a frame, not after that space is used, and again after a clear.
+     */
     s32Fd = AO_GetFd(0, 0);
     REQUIRE(s32Fd >= 0);
-    REQUIRE_EQ(send_dc(0, 2, 1000, AIO_NO_BLOCK), SYS_ERR_OK);
     stPoll.fd = s32Fd;
     stPoll.events = POLLIN;
+    REQUIRE(poll(&stPoll, 1, 0) == 1);
+    REQUIRE_EQ(send_dc(0, 2, 1000, AIO_NO_BLOCK), SYS_ERR_OK);
     REQUIRE(poll(&stPoll, 1, 0) == 0);
     REQUIRE(fake_playback_advance(1));
+    REQUIRE(poll(&stPoll, 1, 0) == 1);
+    REQUIRE(poll(&stPoll, 1, 0) == 1); /* level, not consumed by poll */
+    REQUIRE_EQ(send_dc(0, 2, 1000, AIO_NO_BLOCK), SYS_ERR_OK);
+    REQUIRE(poll(&stPoll, 1, 0) == 0);
+    REQUIRE_EQ(AO_ClearChnBuf(0, 0), SYS_ERR_OK);
     REQUIRE(poll(&stPoll, 1, 0) == 1);
 
     /* A stereo map exchanges the two channels. */
@@ -741,6 +807,7 @@ int main(void) {
     RUN(test_ao_clear);
     RUN(test_ao_drain_eos);
     RUN(test_ao_drain_disable);
+    RUN(test_ao_send_after_close);
     RUN(test_ao_position_delay);
     RUN(test_ao_chn_gain);
     RUN(test_ao_mixing_and_track);

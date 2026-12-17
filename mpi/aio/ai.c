@@ -118,6 +118,7 @@ typedef struct _AiChnCtx {
     S32 s32MuteGainDb;
 
     S32 s32DataFd; /* readable when a frame is queued */
+    BOOL bDataSignaled; /* s32DataFd currently readable */
     S32 s32SaveFd; /* debug save file */
     U64 u64SavedBytes;
     U32 u32SaveLimit;
@@ -329,6 +330,27 @@ static U32 ai_pool_get_slot(AiChnCtx *pstChn) {
 
 /* ======================== Capture Path ======================== */
 
+/*
+ * Keep the data-ready fd level triggered: readable exactly while a frame is
+ * queued. The counter is only ever 0 or 1 and only touched here, under the
+ * channel lock. Call after every change of the queue count.
+ */
+static VOID ai_chn_sync_data_fd(AiChnCtx *pstChn) {
+    BOOL bReady = pstChn->pstPool != NULL && pstChn->pstPool->u32QueueCnt > 0;
+    uint64_t u64Val = 1;
+
+    if (pstChn->s32DataFd < 0 || bReady == pstChn->bDataSignaled)
+        return;
+    if (bReady) {
+        if (write(pstChn->s32DataFd, &u64Val, sizeof(u64Val)) < 0) {
+            /* Cannot fail for a counter of 0 or 1. */
+        }
+    } else if (read(pstChn->s32DataFd, &u64Val, sizeof(u64Val)) < 0) {
+        /* Already zero. */
+    }
+    pstChn->bDataSignaled = bReady;
+}
+
 /* Advance the device volume/mute ramp by one capture period. */
 static float ai_dev_gain_step(AiDevCtx *pstDev) {
     float fGain;
@@ -481,13 +503,7 @@ static VOID ai_chn_emit(AiChnCtx *pstChn, const U8 *pu8Pcm, const float *pfSampl
     if (pstPool->u32QueueCnt > pstChn->u32PeakQueued)
         pstChn->u32PeakQueued = pstPool->u32QueueCnt;
     pthread_cond_broadcast(&pstChn->stCond);
-    if (pstChn->s32DataFd >= 0) {
-        uint64_t u64One = 1;
-
-        if (write(pstChn->s32DataFd, &u64One, sizeof(u64One)) < 0) {
-            /* Readable already. */
-        }
-    }
+    ai_chn_sync_data_fd(pstChn);
 }
 
 /* Feed one device period to a channel. Called with the channel locked. */
@@ -685,6 +701,7 @@ static VOID ai_chn_release_resources(AiChnCtx *pstChn) {
     if (pstChn->s32DataFd >= 0) {
         close(pstChn->s32DataFd);
         pstChn->s32DataFd = -1;
+        pstChn->bDataSignaled = MPP_FALSE;
     }
     if (pstChn->s32SaveFd >= 0) {
         close(pstChn->s32SaveFd);
@@ -1204,6 +1221,7 @@ S32 AI_EnableChn(AI_DEV AiDev, AI_CHN AiChn) {
     pstChn->u64Dropped = 0;
     pstChn->u32PeakQueued = 0;
     pstChn->bLost = MPP_FALSE;
+    pstChn->bDataSignaled = MPP_FALSE;
     pstChn->bEnabled = MPP_TRUE;
     pthread_mutex_unlock(&pstChn->stLock);
     AI_LOG_INFO("dev %d chn %d enabled: %u Hz, %u points per frame", AiDev, AiChn, u32OutRate, u32OutFrames);
@@ -1304,6 +1322,7 @@ S32 AI_GetFrame(AI_DEV AiDev, AI_CHN AiChn, AudioFrameS *pstFrame, AecFrameS *ps
 
             pstPool->u32QueueHead = (pstPool->u32QueueHead + 1) % pstPool->u32QueueCap;
             pstPool->u32QueueCnt--;
+            ai_chn_sync_data_fd(pstChn);
             pstPool->u32HeldCnt++;
             pstSlot->eState = AI_SLOT_HELD;
 

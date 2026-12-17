@@ -967,12 +967,21 @@ static VOID cmd_more(void) {
     CHECK(AO_QueryChnStat(0, 0, &stStat) == SYS_ERR_OK && stStat.u32ChnTotalNum == 6,
         "the send queue holds 6 frames (%u)", stStat.u32ChnTotalNum);
 
+    /* Readable while the send queue has room, quiet once it is full. */
     s32Fd = AO_GetFd(0, 0);
     stPfd.fd = s32Fd;
-    stPfd.events = POLLOUT;
+    stPfd.events = POLLIN;
     stPfd.revents = 0;
-    CHECK(s32Fd >= 0 && poll(&stPfd, 1, 100) == 1 && (stPfd.revents & POLLOUT) != 0,
-        "AO_GetFd returns a writable fd (%d)", s32Fd);
+    CHECK(s32Fd >= 0 && poll(&stPfd, 1, 0) == 1 && (stPfd.revents & POLLIN) != 0,
+        "AO_GetFd is readable on an empty queue (%d)", s32Fd);
+    CHECK(AO_PauseChn(0, 0) == SYS_ERR_OK, "pause to fill the queue");
+    for (i = 0; i < 6; i++)
+        ao_send_tone_to(0, (U64)i * ao_points(), 1000);
+    CHECK(poll(&stPfd, 1, 0) == 0, "AO_GetFd is quiet on a full queue");
+    CHECK(AO_ResumeChn(0, 0) == SYS_ERR_OK, "resume");
+    CHECK(poll(&stPfd, 1, 1000) == 1 && (stPfd.revents & POLLIN) != 0,
+        "AO_GetFd wakes when the device takes a frame");
+    CHECK(AO_ClearChnBuf(0, 0) == SYS_ERR_OK, "clear before the next step");
 
     CHECK(AO_SetMute(0, MPP_TRUE, NULL) == SYS_ERR_OK, "device mute");
     CHECK(AO_GetMute(0, &bMute, NULL) == SYS_ERR_OK && bMute, "mute reads back");

@@ -127,6 +127,7 @@ typedef struct _AoChnCtx {
     BOOL bDataSeen;
 
     S32 s32SpaceFd;
+    BOOL bSpaceSignaled; /* s32SpaceFd currently readable */
 } AoChnCtx;
 
 typedef struct _AoDevCtx {
@@ -267,17 +268,32 @@ static S32 ao_ctl_enter(VOID) {
 
 /* ======================== Playback Path ======================== */
 
-static VOID ao_chn_pop(AoChnCtx *pstChn) {
-    uint64_t u64One = 1;
+/*
+ * Keep the queue-space fd level triggered: readable exactly while the send
+ * queue has room. The counter is only ever 0 or 1 and only touched here, under
+ * the channel lock. Call after every change of u32QueueCnt.
+ */
+static VOID ao_chn_sync_space_fd(AoChnCtx *pstChn) {
+    BOOL bSpace = pstChn->u32QueueCnt < pstChn->u32QueueCap;
+    uint64_t u64Val = 1;
 
+    if (pstChn->s32SpaceFd < 0 || bSpace == pstChn->bSpaceSignaled)
+        return;
+    if (bSpace) {
+        if (write(pstChn->s32SpaceFd, &u64Val, sizeof(u64Val)) < 0) {
+            /* Cannot fail for a counter of 0 or 1. */
+        }
+    } else if (read(pstChn->s32SpaceFd, &u64Val, sizeof(u64Val)) < 0) {
+        /* Already zero. */
+    }
+    pstChn->bSpaceSignaled = bSpace;
+}
+
+static VOID ao_chn_pop(AoChnCtx *pstChn) {
     pstChn->u32QueueHead = (pstChn->u32QueueHead + 1) % pstChn->u32QueueCap;
     pstChn->u32QueueCnt--;
     pthread_cond_broadcast(&pstChn->stCond);
-    if (pstChn->s32SpaceFd >= 0) {
-        if (write(pstChn->s32SpaceFd, &u64One, sizeof(u64One)) < 0) {
-            /* Already readable. */
-        }
-    }
+    ao_chn_sync_space_fd(pstChn);
 }
 
 static VOID ao_chn_feed(AoChnCtx *pstChn, const float *pfIn, U32 u32Frames) {
@@ -753,6 +769,7 @@ static VOID ao_chn_release_resources(AoChnCtx *pstChn) {
     if (pstChn->s32SpaceFd >= 0) {
         close(pstChn->s32SpaceFd);
         pstChn->s32SpaceFd = -1;
+        pstChn->bSpaceSignaled = MPP_FALSE;
     }
     if (pstChn->bVqeBuilt) {
         for (c = 0; c < AUDIO_MAX_PCM_CHANNELS; c++)
@@ -1296,6 +1313,8 @@ S32 AO_EnableChn(AO_DEV AoDev, AO_CHN AoChn) {
     pstChn->bDataSeen = MPP_FALSE;
     aio_gain_set(&pstChn->stVolume, pstChn->s32VolDb, 0);
     aio_gain_set(&pstChn->stMute, pstChn->bMuteTarget ? AIO_VOLUME_MIN_DB : 0, 0);
+    pstChn->bSpaceSignaled = MPP_FALSE;
+    ao_chn_sync_space_fd(pstChn);
     pstChn->bEnabled = MPP_TRUE;
     pthread_mutex_unlock(&pstChn->stLock);
     AO_LOG_INFO("dev %d chn %d enabled: %u Hz, %u points per frame, queue of %u frames", AoDev, AoChn, u32InRate,
@@ -1412,12 +1431,19 @@ S32 AO_SendFrame(AO_DEV AoDev, AO_CHN AoChn, const AudioFrameS *pstData, S32 s32
             ret = AO_ERR_ABORTED;
             break;
         }
+        /* The input may have been closed while this call slept. */
+        if (pstChn->bDraining || pstChn->bInputEnded) {
+            AO_LOG_ERR("dev %d chn %d is draining or ended, no new input", AoDev, AoChn);
+            ret = SYS_ERR_BUSY;
+            break;
+        }
         if (pstChn->u32QueueCnt < pstChn->u32QueueCap) {
             /* The payload is copied: the caller may reuse its buffer at once. */
             memcpy(pstChn->pu8Queue +
                     (size_t)((pstChn->u32QueueHead + pstChn->u32QueueCnt) % pstChn->u32QueueCap) * pstChn->u32FrameBytes,
                 pstData->pu8Data, pstChn->u32FrameBytes);
             pstChn->u32QueueCnt++;
+            ao_chn_sync_space_fd(pstChn);
             if (pstChn->u32QueueCnt > pstChn->u32PeakQueued)
                 pstChn->u32PeakQueued = pstChn->u32QueueCnt;
             pstChn->u64Accepted += pstChn->u32InFrames;
@@ -1840,6 +1866,7 @@ S32 AO_ClearChnBuf(AO_DEV AoDev, AO_CHN AoChn) {
     }
     pstChn->u32QueueHead = 0;
     pstChn->u32QueueCnt = 0;
+    ao_chn_sync_space_fd(pstChn);
     pstChn->u32FifoLen = 0;
     pstChn->bRsDirty = MPP_FALSE;
     pstChn->bPlaying = MPP_FALSE;
@@ -2019,6 +2046,7 @@ S32 AO_SendEndOfStream(AO_DEV AoDev, AO_CHN AoChn, BOOL bInstant) {
     if (bInstant) {
         pstChn->u32QueueHead = 0;
         pstChn->u32QueueCnt = 0;
+        ao_chn_sync_space_fd(pstChn);
         pstChn->u32FifoLen = 0;
         pstChn->bRsDirty = MPP_FALSE;
         if (pstChn->pstRs != NULL)
