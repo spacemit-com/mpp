@@ -191,10 +191,61 @@ static void test_thread_create_failure(void) {
     REQUIRE_EQ(fake_stats()->u32Opens, 2);
     REQUIRE_EQ(fake_stats()->u32Closes, 2);
     REQUIRE_EQ(AI_EnableChn(0, 0), SYS_ERR_NOT_INIT); /* the device stayed disabled */
+    /* The event queues opened on the way are closed again, fd included. */
+    REQUIRE(!g_stAi.astDev[0].stEvents.bOpen);
+    REQUIRE_EQ(g_stAi.astDev[0].stEvents.s32Fd, -1);
+    REQUIRE(!g_stAo.astDev[0].stEvents.bOpen);
+    REQUIRE_EQ(g_stAo.astDev[0].stEvents.s32Fd, -1);
 
     g_bFailThread = MPP_FALSE;
     REQUIRE_EQ(AI_EnableDev(0), SYS_ERR_OK);
     REQUIRE_EQ(AO_EnableDev(0), SYS_ERR_OK);
+    /* A fresh queue for the new epoch. */
+    REQUIRE_EQ(g_stAi.astDev[0].stEvents.u64Epoch, g_stAi.astDev[0].u64EventEpoch);
+    REQUIRE_EQ(g_stAo.astDev[0].stEvents.u64Epoch, g_stAo.astDev[0].u64EventEpoch);
+    REQUIRE_EQ(AI_DisableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(g_lLive, 0);
+    REQUIRE_EQ(AI_DeInit(), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DeInit(), SYS_ERR_OK);
+}
+
+/*
+ * The card refuses to start after the device was set up: the event queue
+ * opened on the way is closed again, and a retry gets a working queue.
+ */
+static void test_start_failure(void) {
+    AioDevAttrS stAttr = test_dev_attr(16000, 1, 320, 4);
+    AudioEventS stEvent;
+
+    fake_reset();
+    REQUIRE_EQ(AI_Init(), SYS_ERR_OK);
+    REQUIRE_EQ(AO_Init(), SYS_ERR_OK);
+    REQUIRE_EQ(AI_SetDevAttr(0, &stAttr), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetDevAttr(0, &stAttr), SYS_ERR_OK);
+
+    fake_set_start_error(AIO_AL_ERR_IO);
+    REQUIRE(AI_EnableDev(0) != SYS_ERR_OK);
+    REQUIRE(AO_EnableDev(0) != SYS_ERR_OK);
+    REQUIRE_EQ(g_lLive, 0);
+    REQUIRE_EQ(fake_stats()->u32Opens, fake_stats()->u32Closes);
+    REQUIRE(!g_stAi.astDev[0].stEvents.bOpen);
+    REQUIRE_EQ(g_stAi.astDev[0].stEvents.s32Fd, -1);
+    REQUIRE(!g_stAo.astDev[0].stEvents.bOpen);
+    REQUIRE_EQ(g_stAo.astDev[0].stEvents.s32Fd, -1);
+    REQUIRE(AI_GetEventFd(0) < 0);
+    REQUIRE(AO_GetEventFd(0) < 0);
+
+    fake_set_start_error(AIO_AL_OK);
+    REQUIRE_EQ(AI_EnableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(g_stAi.astDev[0].stEvents.u64Epoch, g_stAi.astDev[0].u64EventEpoch);
+    REQUIRE_EQ(g_stAo.astDev[0].stEvents.u64Epoch, g_stAo.astDev[0].u64EventEpoch);
+    /* The new queue delivers events of the new epoch. */
+    fake_inject(AIO_AL_DIR_CAPTURE, AIO_AL_ERR_XRUN);
+    REQUIRE(fake_capture_advance(1));
+    REQUIRE_EQ(AI_GetEvent(0, &stEvent, 1000), SYS_ERR_OK);
+    REQUIRE_EQ(stEvent.eType, AUDIO_EVENT_XRUN);
     REQUIRE_EQ(AI_DisableDev(0), SYS_ERR_OK);
     REQUIRE_EQ(AO_DisableDev(0), SYS_ERR_OK);
     REQUIRE_EQ(g_lLive, 0);
@@ -243,6 +294,7 @@ int main(void) {
     RUN(test_ai_alloc_failures);
     RUN(test_ao_alloc_failures);
     RUN(test_thread_create_failure);
+    RUN(test_start_failure);
     RUN(test_lost_while_enabling);
 
     return 0;

@@ -1113,11 +1113,13 @@ S32 AO_EnableDev(AO_DEV AoDev) {
     s32AlRet = ao_dev_prefill(pstDev);
     if (s32AlRet != AIO_AL_OK) {
         AO_LOG_ERR("dev %d: cannot start playback: backend error %d", AoDev, s32AlRet);
+        aio_event_close(&pstDev->stEvents);
         ao_dev_close(pstDev);
         AO_CTL_LEAVE(aio_backend_err_to_sys(s32AlRet));
     }
     if (pthread_create(&pstDev->stThread, NULL, ao_playback_thread, pstDev) != 0) {
         AO_LOG_ERR("dev %d: cannot create playback thread", AoDev);
+        aio_event_close(&pstDev->stEvents);
         ao_dev_close(pstDev);
         AO_CTL_LEAVE(SYS_ERR_NOMEM);
     }

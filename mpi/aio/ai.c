@@ -1048,11 +1048,13 @@ S32 AI_EnableDev(AI_DEV AiDev) {
     s32AlRet = g_stAi.pstOps->pcm_start(pstDev->pstPcm);
     if (s32AlRet != AIO_AL_OK) {
         AI_LOG_ERR("dev %d: cannot start capture: backend error %d", AiDev, s32AlRet);
+        aio_event_close(&pstDev->stEvents);
         ai_dev_close(pstDev);
         AI_CTL_LEAVE(aio_backend_err_to_sys(s32AlRet));
     }
     if (pthread_create(&pstDev->stThread, NULL, ai_capture_thread, pstDev) != 0) {
         AI_LOG_ERR("dev %d: cannot create capture thread", AiDev);
+        aio_event_close(&pstDev->stEvents);
         ai_dev_close(pstDev);
         AI_CTL_LEAVE(SYS_ERR_NOMEM);
     }

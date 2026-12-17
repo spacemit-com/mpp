@@ -47,6 +47,8 @@ VOID fake_set_geometry(U32 u32Period, U32 u32Buffer);
 VOID fake_inject(AioAlDir eDir, S32 s32Err);
 /* The next pcm_read/pcm_write of that direction fails once with s32Err; pcm_wait does not see it. */
 VOID fake_inject_io(AioAlDir eDir, S32 s32Err);
+/* Make pcm_start fail with this backend error (AIO_AL_OK to clear). */
+VOID fake_set_start_error(S32 s32Err);
 /* pcm_recover returns this from now on. */
 VOID fake_set_recover_error(S32 s32Err);
 

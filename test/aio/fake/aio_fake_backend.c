@@ -66,6 +66,7 @@ static S32 g_as32MixMax[2] = {30, 30};
 static S32 g_as32MixGain[2];
 static BOOL g_abMixMute[2];
 static BOOL g_bMixSwitch = MPP_TRUE;
+static S32 g_s32StartErr = AIO_AL_OK;
 
 static VOID fake_once(VOID) {
     aio_cond_init(&g_stCond);
@@ -164,6 +165,7 @@ VOID fake_reset(VOID) {
     g_s64CapTsOffsetNs = 0;
     g_bMixerEnabled = MPP_TRUE;
     g_bMixSwitch = MPP_TRUE;
+    g_s32StartErr = AIO_AL_OK;
     for (i = 0; i < 2; i++) {
         g_as32MixMin[i] = -20;
         g_as32MixMax[i] = 30;
@@ -219,6 +221,12 @@ VOID fake_inject(AioAlDir eDir, S32 s32Err) {
     pthread_mutex_lock(&g_stLock);
     g_astPcm[eDir].s32Inject = s32Err;
     fake_kick(&g_astPcm[eDir]);
+    pthread_mutex_unlock(&g_stLock);
+}
+
+VOID fake_set_start_error(S32 s32Err) {
+    pthread_mutex_lock(&g_stLock);
+    g_s32StartErr = s32Err;
     pthread_mutex_unlock(&g_stLock);
 }
 
@@ -381,12 +389,17 @@ static S32 fake_pcm_close(AioAlPcm *pstPcm) {
 }
 
 static S32 fake_pcm_start(AioAlPcm *pstPcm) {
+    S32 ret;
+
     pthread_mutex_lock(&g_stLock);
-    pstPcm->bRunning = MPP_TRUE;
-    g_stStats.u32Starts++;
+    ret = g_s32StartErr;
+    if (ret == AIO_AL_OK) {
+        pstPcm->bRunning = MPP_TRUE;
+        g_stStats.u32Starts++;
+    }
     pthread_mutex_unlock(&g_stLock);
 
-    return AIO_AL_OK;
+    return ret;
 }
 
 static S32 fake_pcm_stop(AioAlPcm *pstPcm) {
