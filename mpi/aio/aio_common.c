@@ -379,8 +379,11 @@ VOID aio_float_to_pcm(const float *pfSrc, VOID *pDst, U32 u32Samples, AudioPcmFo
                 float f = pfSrc[i] * 128.0f + 128.0f;
                 int32_t v;
 
-                if (!(f > 0.0f))
-                    v = (f < 0.0f) ? 0 : 128;
+                /* NaN is silence; any finite value at or below 0 is code 0. */
+                if (f != f)
+                    v = 128;
+                else if (f <= 0.0f)
+                    v = 0;
                 else if (f >= 255.0f)
                     v = 255;
                 else
