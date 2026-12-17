@@ -73,10 +73,11 @@ VOID aio_gain_apply(AioGain *pstGain, float *pfBuf, U32 u32Samples, U32 u32Chann
     for (i = 0; i < u32Samples / u32Channels; i++) {
         float fGain = pstGain->fCurrent;
 
-        if (u32Channels == 1 && fGain == 1.0f)
-            continue;
-        for (c = 0; c < u32Channels; c++)
-            pfBuf[(size_t)i * u32Channels + c] *= fGain;
+        /* Unity skips the multiply only; a pending fade still advances. */
+        if (fGain != 1.0f) {
+            for (c = 0; c < u32Channels; c++)
+                pfBuf[(size_t)i * u32Channels + c] *= fGain;
+        }
         if (pstGain->u32Remaining > 0) {
             pstGain->fCurrent += pstGain->fStep;
             if (--pstGain->u32Remaining == 0) {

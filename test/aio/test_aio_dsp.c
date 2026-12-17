@@ -84,6 +84,25 @@ static void test_gain(void) {
     REQUIRE_EQ(stGain.u32Remaining, 0);
     REQUIRE(fabsf(stGain.fCurrent - 1.0f) < 1e-6f);
 
+    /*
+     * Mono at unity gain still has to start a fade: from 0 dB down to
+     * silence over 100 samples the last sample is silent and the ramp is
+     * finished.
+     */
+    stGain.fCurrent = stGain.fTarget = 1.0f;
+    stGain.fStep = 0.0f;
+    stGain.u32Remaining = 0;
+    aio_gain_set(&stGain, AIO_VOLUME_MIN_DB, 100);
+    for (i = 0; i < 100; i++) {
+        afBuf[0] = 1.0f;
+        aio_gain_apply(&stGain, afBuf, 1, 1);
+    }
+    REQUIRE_EQ(stGain.u32Remaining, 0);
+    REQUIRE_EQ(stGain.fCurrent, 0.0f);
+    afBuf[0] = 1.0f;
+    aio_gain_apply(&stGain, afBuf, 1, 1);
+    REQUIRE_EQ(afBuf[0], 0.0f);
+
     /* Interleaved frames share one gain step. */
     aio_gain_set(&stGain, -120, 0);
     afBuf[0] = afBuf[1] = afBuf[2] = 1.0f;
