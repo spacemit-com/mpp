@@ -60,6 +60,13 @@ static U32 g_u32GeoBuffer;
 static FakeSourceFn g_pfnSource = fake_ramp_source;
 static BOOL g_bCapTsValid = MPP_TRUE;
 static S64 g_s64CapTsOffsetNs;
+static BOOL g_bMixerEnabled = MPP_TRUE;
+static S32 g_as32MixMin[2] = {-20, -20};
+static S32 g_as32MixMax[2] = {30, 30};
+static S32 g_as32MixGain[2];
+static BOOL g_abMixMute[2];
+static BOOL g_bMixSwitch = MPP_TRUE;
+static S32 g_s32StartErr = AIO_AL_OK;
 
 static VOID fake_once(VOID) {
     aio_cond_init(&g_stCond);
@@ -82,6 +89,47 @@ static BOOL fake_ready(const struct _AioAlPcm *pstPcm, U32 u32Frames) {
 }
 
 /* ======================== Test control ======================== */
+
+VOID fake_set_mixer(BOOL bEnabled, S32 s32MinGain, S32 s32MaxGain) {
+    S32 i;
+
+    pthread_mutex_lock(&g_stLock);
+    g_bMixerEnabled = bEnabled;
+    for (i = 0; i < 2; i++) {
+        g_as32MixMin[i] = s32MinGain;
+        g_as32MixMax[i] = s32MaxGain;
+        g_as32MixGain[i] = 0;
+        g_abMixMute[i] = MPP_FALSE;
+    }
+    g_bMixSwitch = MPP_TRUE;
+    pthread_mutex_unlock(&g_stLock);
+}
+
+VOID fake_set_mixer_switch(BOOL bPresent) {
+    pthread_mutex_lock(&g_stLock);
+    g_bMixSwitch = bPresent;
+    pthread_mutex_unlock(&g_stLock);
+}
+
+BOOL fake_mixer_mute(AioAlDir eDir) {
+    BOOL bMute;
+
+    pthread_mutex_lock(&g_stLock);
+    bMute = g_abMixMute[eDir];
+    pthread_mutex_unlock(&g_stLock);
+
+    return bMute;
+}
+
+S32 fake_mixer_gain(AioAlDir eDir) {
+    S32 s32Gain;
+
+    pthread_mutex_lock(&g_stLock);
+    s32Gain = g_as32MixGain[eDir];
+    pthread_mutex_unlock(&g_stLock);
+
+    return s32Gain;
+}
 
 float fake_ramp_source(U64 u64Frame, U32 u32Ch) {
     return (float)(int16_t)(u64Frame + 1000ULL * u32Ch) * (1.0f / 32768.0f);
@@ -115,6 +163,15 @@ VOID fake_reset(VOID) {
     g_pfnSource = fake_ramp_source;
     g_bCapTsValid = MPP_TRUE;
     g_s64CapTsOffsetNs = 0;
+    g_bMixerEnabled = MPP_TRUE;
+    g_bMixSwitch = MPP_TRUE;
+    g_s32StartErr = AIO_AL_OK;
+    for (i = 0; i < 2; i++) {
+        g_as32MixMin[i] = -20;
+        g_as32MixMax[i] = 30;
+        g_as32MixGain[i] = 0;
+        g_abMixMute[i] = MPP_FALSE;
+    }
     pthread_mutex_unlock(&g_stLock);
 }
 
@@ -164,6 +221,12 @@ VOID fake_inject(AioAlDir eDir, S32 s32Err) {
     pthread_mutex_lock(&g_stLock);
     g_astPcm[eDir].s32Inject = s32Err;
     fake_kick(&g_astPcm[eDir]);
+    pthread_mutex_unlock(&g_stLock);
+}
+
+VOID fake_set_start_error(S32 s32Err) {
+    pthread_mutex_lock(&g_stLock);
+    g_s32StartErr = s32Err;
     pthread_mutex_unlock(&g_stLock);
 }
 
@@ -326,12 +389,17 @@ static S32 fake_pcm_close(AioAlPcm *pstPcm) {
 }
 
 static S32 fake_pcm_start(AioAlPcm *pstPcm) {
+    S32 ret;
+
     pthread_mutex_lock(&g_stLock);
-    pstPcm->bRunning = MPP_TRUE;
-    g_stStats.u32Starts++;
+    ret = g_s32StartErr;
+    if (ret == AIO_AL_OK) {
+        pstPcm->bRunning = MPP_TRUE;
+        g_stStats.u32Starts++;
+    }
     pthread_mutex_unlock(&g_stLock);
 
-    return AIO_AL_OK;
+    return ret;
 }
 
 static S32 fake_pcm_stop(AioAlPcm *pstPcm) {
@@ -547,6 +615,87 @@ static S32 fake_pcm_get_status(AioAlPcm *pstPcm, AioAlPcmStatus *pstStatus) {
     return AIO_AL_OK;
 }
 
+/* ======================== Analog controls ======================== */
+
+static S32 fake_mixer_get_range(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstRange) {
+    S32 ret = AIO_AL_OK;
+
+    (VOID)s32Card;
+    pthread_mutex_lock(&g_stLock);
+    if (!g_bMixerEnabled) {
+        ret = AIO_AL_ERR_UNSUP;
+    } else {
+        memset(pstRange, 0, sizeof(*pstRange));
+        pstRange->s32MinGain = g_as32MixMin[eDir];
+        pstRange->s32MaxGain = g_as32MixMax[eDir];
+    }
+    pthread_mutex_unlock(&g_stLock);
+
+    return ret;
+}
+
+static S32 fake_mixer_get_gain(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstGain) {
+    S32 ret = AIO_AL_OK;
+
+    (VOID)s32Card;
+    pthread_mutex_lock(&g_stLock);
+    if (!g_bMixerEnabled) {
+        ret = AIO_AL_ERR_UNSUP;
+    } else {
+        memset(pstGain, 0, sizeof(*pstGain));
+        pstGain->s32LeftValue = g_as32MixGain[eDir];
+        pstGain->s32RightValue = g_as32MixGain[eDir];
+        pstGain->s32MinGain = g_as32MixMin[eDir];
+        pstGain->s32MaxGain = g_as32MixMax[eDir];
+    }
+    pthread_mutex_unlock(&g_stLock);
+
+    return ret;
+}
+
+static S32 fake_mixer_set_gain(S32 s32Card, AioAlDir eDir, const AudioAnalogGainS *pstGain) {
+    S32 ret = AIO_AL_OK;
+
+    (VOID)s32Card;
+    pthread_mutex_lock(&g_stLock);
+    if (!g_bMixerEnabled) {
+        ret = AIO_AL_ERR_UNSUP;
+    } else {
+        g_as32MixGain[eDir] = pstGain->s32LeftValue;
+    }
+    pthread_mutex_unlock(&g_stLock);
+
+    return ret;
+}
+
+static S32 fake_mixer_get_mute(S32 s32Card, AioAlDir eDir, BOOL *pbMute) {
+    S32 ret = AIO_AL_OK;
+
+    (VOID)s32Card;
+    pthread_mutex_lock(&g_stLock);
+    if (!g_bMixerEnabled || !g_bMixSwitch)
+        ret = AIO_AL_ERR_UNSUP;
+    else
+        *pbMute = g_abMixMute[eDir];
+    pthread_mutex_unlock(&g_stLock);
+
+    return ret;
+}
+
+static S32 fake_mixer_set_mute(S32 s32Card, AioAlDir eDir, BOOL bMute) {
+    S32 ret = AIO_AL_OK;
+
+    (VOID)s32Card;
+    pthread_mutex_lock(&g_stLock);
+    if (!g_bMixerEnabled || !g_bMixSwitch)
+        ret = AIO_AL_ERR_UNSUP;
+    else
+        g_abMixMute[eDir] = bMute ? MPP_TRUE : MPP_FALSE;
+    pthread_mutex_unlock(&g_stLock);
+
+    return ret;
+}
+
 static const AioAlOps g_stFakeOps = {
     .init = fake_init,
     .deinit = fake_deinit,
@@ -559,6 +708,11 @@ static const AioAlOps g_stFakeOps = {
     .pcm_write = fake_pcm_write,
     .pcm_recover = fake_pcm_recover,
     .pcm_get_status = fake_pcm_get_status,
+    .mixer_get_range = fake_mixer_get_range,
+    .mixer_get_gain = fake_mixer_get_gain,
+    .mixer_set_gain = fake_mixer_set_gain,
+    .mixer_get_mute = fake_mixer_get_mute,
+    .mixer_set_mute = fake_mixer_set_mute,
 };
 
 /* ======================== Loader replacement ======================== */

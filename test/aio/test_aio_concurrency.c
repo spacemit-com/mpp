@@ -11,6 +11,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "ai_api.h"
@@ -326,6 +327,76 @@ static void test_churn(void) {
     both_down();
 }
 
+/* ======================== Controls under running traffic ======================== */
+
+static void *control_reader_thread(void *pArg) {
+    while (atomic_load(&g_bRun)) {
+        AudioTrackMode eTrack;
+        AudioFadeS stFade;
+        BOOL bMute;
+        S32 s32Db;
+
+        REQUIRE_EQ(AO_GetTrackMode(0, &eTrack), SYS_ERR_OK);
+        REQUIRE(eTrack == AUDIO_TRACK_NORMAL || eTrack == AUDIO_TRACK_BOTH_LEFT);
+        REQUIRE_EQ(AI_GetTrackMode(0, &eTrack), SYS_ERR_OK);
+        REQUIRE(eTrack == AUDIO_TRACK_NORMAL || eTrack == AUDIO_TRACK_BOTH_LEFT);
+        REQUIRE_EQ(AO_GetVolume(0, &s32Db), SYS_ERR_OK);
+        REQUIRE(s32Db == 0 || s32Db == -6);
+        REQUIRE_EQ(AI_GetVolume(0, &s32Db), SYS_ERR_OK);
+        REQUIRE(s32Db == 0 || s32Db == -6);
+        REQUIRE_EQ(AO_GetMute(0, &bMute, &stFade), SYS_ERR_OK);
+        REQUIRE_EQ(AI_GetMute(0, &bMute, &stFade), SYS_ERR_OK);
+    }
+
+    return NULL;
+}
+
+/*
+ * Track mode, volume and mute change while both device threads process
+ * frames and another thread reads them back. Meant for TSan: the device
+ * threads and the getters must see these fields only under their lock.
+ */
+static void test_controls_while_running(void) {
+    pthread_t stReader, stSender, stClock, stControl;
+    AudioFadeS stFade;
+    U32 i;
+
+    both_up();
+    REQUIRE_EQ(AI_EnableChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+    atomic_store(&g_bRun, MPP_TRUE);
+    REQUIRE(pthread_create(&stClock, NULL, free_clock_thread, NULL) == 0);
+    REQUIRE(pthread_create(&stReader, NULL, churn_reader_thread, NULL) == 0);
+    REQUIRE(pthread_create(&stSender, NULL, churn_sender_thread, NULL) == 0);
+    REQUIRE(pthread_create(&stControl, NULL, control_reader_thread, NULL) == 0);
+
+    memset(&stFade, 0, sizeof(stFade));
+    stFade.bFade = MPP_TRUE;
+    stFade.eFadeInRate = AUDIO_FADE_RATE_128;
+    stFade.eFadeOutRate = AUDIO_FADE_RATE_128;
+    for (i = 0; i < 2000; i++) {
+        AudioTrackMode eTrack = (i & 1) ? AUDIO_TRACK_BOTH_LEFT : AUDIO_TRACK_NORMAL;
+        S32 s32Db = (i & 2) ? -6 : 0;
+        BOOL bMute = (i & 4) ? MPP_TRUE : MPP_FALSE;
+
+        REQUIRE_EQ(AO_SetTrackMode(0, eTrack), SYS_ERR_OK);
+        REQUIRE_EQ(AI_SetTrackMode(0, eTrack), SYS_ERR_OK);
+        REQUIRE_EQ(AO_SetVolume(0, s32Db), SYS_ERR_OK);
+        REQUIRE_EQ(AI_SetVolume(0, s32Db), SYS_ERR_OK);
+        REQUIRE_EQ(AO_SetMute(0, bMute, &stFade), SYS_ERR_OK);
+        REQUIRE_EQ(AI_SetMute(0, bMute, &stFade), SYS_ERR_OK);
+        if ((i & 63) == 0)
+            usleep(200);
+    }
+
+    atomic_store(&g_bRun, MPP_FALSE);
+    pthread_join(stControl, NULL);
+    pthread_join(stClock, NULL);
+    pthread_join(stReader, NULL);
+    pthread_join(stSender, NULL);
+    both_down();
+}
+
 /* ======================== Init / DeInit churn ======================== */
 
 static void *init_churn_reader_thread(void *pArg) {
@@ -391,6 +462,7 @@ int main(void) {
     RUN(test_multi_sender);
     RUN(test_disable_wakes_everyone);
     RUN(test_churn);
+    RUN(test_controls_while_running);
     RUN(test_init_churn);
 
     return 0;

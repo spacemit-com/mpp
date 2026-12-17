@@ -47,6 +47,8 @@ VOID fake_set_geometry(U32 u32Period, U32 u32Buffer);
 VOID fake_inject(AioAlDir eDir, S32 s32Err);
 /* The next pcm_read/pcm_write of that direction fails once with s32Err; pcm_wait does not see it. */
 VOID fake_inject_io(AioAlDir eDir, S32 s32Err);
+/* Make pcm_start fail with this backend error (AIO_AL_OK to clear). */
+VOID fake_set_start_error(S32 s32Err);
 /* pcm_recover returns this from now on. */
 VOID fake_set_recover_error(S32 s32Err);
 
@@ -73,6 +75,13 @@ VOID fake_capture_tick(U32 u32Periods);
 VOID fake_playback_tick(U32 u32Periods);
 /* Wait until the device thread of that direction is blocked in pcm_wait. */
 BOOL fake_wait_idle(AioAlDir eDir);
+
+/* Analog control of the fake card: on by default, range -20..30 dB. */
+VOID fake_set_mixer(BOOL bEnabled, S32 s32MinGain, S32 s32MaxGain);
+/* Whether the mixer element has a mute switch (default yes). */
+VOID fake_set_mixer_switch(BOOL bPresent);
+BOOL fake_mixer_mute(AioAlDir eDir);
+S32 fake_mixer_gain(AioAlDir eDir);
 
 /* Everything written to the playback device so far. */
 U64 fake_playback_frames(VOID);

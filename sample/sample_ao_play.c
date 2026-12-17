@@ -227,23 +227,20 @@ int main(int argc, char **argv) {
     }
 
     /*
-     * Let the queue and then the device buffer play out before closing. A
-     * queue that has not moved for a second will not empty any more: the
-     * card went away after the last frame was sent. A frame lasts 512 ms at
-     * most, so a working card takes a frame out well within that second.
+     * Let the last sample play out before closing. DrainChn waits for the
+     * queue, the converter tail and the device buffer, and returns
+     * AO_ERR_ABORTED when the card disappears while waiting. The one-second
+     * slices only exist so that Ctrl-C stops the wait.
      */
-    while (!g_bStop && !bFailed && AO_QueryChnStat(AoDev, AoChn, &stStat) == SYS_ERR_OK &&
-        stStat.u32ChnBusyNum > 0) {
-        u32StalledMs = stStat.u32ChnBusyNum == u32Busy ? u32StalledMs + 10 : 0;
-        u32Busy = stStat.u32ChnBusyNum;
-        if (u32StalledMs >= 1000) {
-            printf("playback stalled with %u frame(s) queued, the sound card is gone\n", u32Busy);
-            bFailed = MPP_TRUE;
-        }
-        usleep(10000);
+    while (!g_bStop && !bFailed) {
+        ret = AO_DrainChn(AoDev, AoChn, 1000);
+        if (ret == SYS_ERR_OK)
+            break;
+        if (ret == SYS_ERR_TIMEOUT)
+            continue;
+        printf("AO_DrainChn failed: %d\n", ret);
+        bFailed = MPP_TRUE;
     }
-    if (!g_bStop && !bFailed)
-        usleep((useconds_t)((stDevAttr.u32FrmNum + 2) * 1000000ULL * u32Points / u32Rate));
     printf("sent %u frame(s)\n", u32Sent);
 
     AO_DisableChn(AoDev, AoChn);

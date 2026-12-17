@@ -17,10 +17,21 @@ AI（Audio Input）从声卡采集 PCM，AO（Audio Output）向声卡播放 PCM
 | 通道 | `AI_EnableChn` `AI_DisableChn` `AI_QueryChnStat` | `AO_EnableChn` `AO_DisableChn` `AO_QueryChnStat` |
 | 数据 | `AI_GetFrame` `AI_ReleaseFrame` | `AO_SendFrame` |
 | 重采样 | `AI_EnableReSmp` `AI_DisableReSmp` | `AO_EnableReSmp` `AO_DisableReSmp` |
+| 通道参数 | `AI_SetChnParam` `AI_GetChnParam` `AI_GetFd` | `AO_SetChnParam` `AO_GetChnParam` `AO_GetFd` |
+| 音量/静音 | `AI_SetVolume` `AI_GetVolume` `AI_SetMute` `AI_GetMute` | `AO_SetVolume` `AO_GetVolume` `AO_SetMute` `AO_GetMute` |
+| 通道音量/静音 | — | `AO_SetChnVolume` `AO_GetChnVolume` `AO_SetChnMute` `AO_GetChnMute` |
+| 模拟增益 | `AI_SetAnalogGain` `AI_GetAnalogGain` | `AO_SetAnalogGain` `AO_GetAnalogGain` |
+| 声道模式 | `AI_SetTrackMode` `AI_GetTrackMode` | `AO_SetTrackMode` `AO_GetTrackMode` |
+| VQE | `AI_SetVqeAttr` `AI_GetVqeAttr` `AI_EnableVqe` `AI_DisableVqe` | `AO_SetVqeAttr` `AO_GetVqeAttr` `AO_EnableVqe` `AO_DisableVqe` |
+| 播放控制 | — | `AO_PauseChn` `AO_ResumeChn` `AO_ClearChnBuf` `AO_DrainChn` `AO_CancelDrainChn` `AO_SendEndOfStream` |
+| 位置/延迟 | — | `AO_QueryDelay` `AO_QueryPlaybackPosition` |
+| 设备发现/事件 | `AI_EnumDevices` `AI_GetEventFd` `AI_GetEvent` `AI_QueryControlCaps` | 同左（`AO_`） |
+| 调试存文件 | `AI_SaveFile` `AI_QueryFileStatus` | — |
 
-头文件里的其余接口（音量、静音、声道模式、编解码、VQE、AEC 参考、事件、存文件、通道参数、fd、
-暂停/清空/排空等）尚未实现：调用时打印一条错误日志并返回 `SYS_ERR_INVAL`，不影响已有通道。
-这些桩函数集中在 `mpi/aio/ai_stub.c`、`mpi/aio/ao_stub.c`。
+尚未实现的只有编解码（`AI_RegisterEncoder` 等 6 个、`AO_RegisterDecoder` 等 6 个）和 AEC 参考
+通路（`AI_EnableAecRef`、`AI_DisableAecRef`）：调用时打印一条错误日志并返回 `SYS_ERR_INVAL`。
+这些桩函数集中在 `mpi/aio/ai_stub.c`、`mpi/aio/ao_stub.c`。`AI_SetVqeAttr` 带 AEC 掩码、或
+指定 AO 参考通道时同样返回 `SYS_ERR_INVAL`。
 
 ## 构建
 
@@ -87,17 +98,17 @@ AO_DeInit();
 
 - 发送队列深度是 4 × `u32FrmNum` 帧。队列满时：`AIO_NO_BLOCK` 返回 `SYS_ERR_FULL`，
   带超时返回 `SYS_ERR_TIMEOUT`，`AIO_BLOCK_INFINITE` 等到有空位。
-- `AO_SendFrame` 成功只表示已入队。没有数据时设备播放静音而不会停，通道断流记入
-  `AO_QueryChnStat` 的 `u64UnderrunPeriods`。这个计数目前是断流的**次数**，不是周期数，
-  见「与头文件的已知差异」。
-- 目前没有排空接口：发完后轮询 `AO_QueryChnStat` 直到 `u32ChnBusyNum` 为 0，再等
-  `u32FrmNum + 2` 帧的时间，然后再停用。`u32FrmNum` 帧是声卡缓冲里还没播完的部分，
-  多出的两帧是启用重采样时转换器里留着的尾巴。
-- 轮询要有退出条件：声卡消失后队列不会再变空，`AO_QueryChnStat` 也不会报错。
-  `AO_SendFrame` 已经返回 `AO_ERR_ABORTED`、或者 `u32ChnBusyNum` 超过一帧的时间没有减少，
-  就不要再等。
-- 每个 AO 设备同一时间只能使能一个通道（多路同时播放需要混音，尚未实现），第二个返回
-  `SYS_ERR_BUSY`。
+- `AO_SendFrame` 成功只表示已入队。没有数据时设备播放静音而不会停，通道断流按**周期**记入
+  `AO_QueryChnStat` 的 `u64UnderrunPeriods`：通道收到过数据之后，每个没有数据可播的周期加 1。
+  暂停期间和流结束之后的空周期不计。
+- 发完后用 `AO_DrainChn(0, 0, 超时)` 等最后一帧真正播完；成功会投递 `AUDIO_EVENT_DRAIN_DONE`。
+  不带阻塞可以用 `AIO_NO_BLOCK`：还在排空时返回 `SYS_ERR_TIMEOUT`，排空继续。
+  `AO_CancelDrainChn` 取消排空但保留队列；`AO_ClearChnBuf` 直接丢弃未播的数据。
+- `AO_SendEndOfStream` 之后 `AO_SendFrame` 返回 `SYS_ERR_BUSY`，直到队列排空、流结束完成，
+  下一次发送自动开始新的播放 epoch。
+- `AO_PauseChn` 期间输出静音，队列保留、发送继续；`AO_ResumeChn` 接着播。
+- 一个 AO 设备可以同时使能多个通道，输出按样点相加（混音），每个通道有独立的音量/静音和淡变。
+  设备音量和声道模式作用在混音之后。单通道且没有处理时，PCM 逐比特直通。
 
 完整示例：`sample/sample_ao_play.c`。
 
@@ -149,29 +160,38 @@ AO_EnableReSmp(0, 0, AUDIO_SAMPLE_RATE_16000); /* 该通道接收 16 kHz 的帧 
 环境变量 `MPP_AI_PCM` / `MPP_AO_PCM` 可以把采集 / 播放的 PCM 名字换成别的，例如
 `MPP_AO_PCM=plughw:1,0` 让 alsa-lib 做格式和声道转换。setuid 程序忽略这两个变量。
 
+## 音量、静音、声道模式与 VQE
+
+- 设备音量 `SetVolume` 是软件增益，范围 `-120..0 dB`（`-120` 即静音），作用于该设备所有通道混音之后。
+- 通道音量 `AO_SetChnVolume` 只作用于该通道，在混音之前；`AO_SetChnMute` 独立于音量，
+  两者都能带淡变（毫秒），淡变按播放进度推进，暂停时冻结。
+- 静音期间帧照常流动，只是内容为 0，PTS 和序号保持连续。
+- 声道模式（`AudioTrackMode`）作用在输出的左/右声道：交换、复制到两侧、混成单声道、单侧静音等。
+  配置了通道映射的通道要求模式为 `NORMAL`。
+- 模拟增益走声卡的 mixer 控件（`AudioControlCaps` 里报告为 `HW_GAIN_DB` / `HW_MUTE`）。
+  声卡没有对应控件时 `Set/GetAnalogGain` 返回 `SYS_ERR_NOT_FOUND`，可先用
+  `AI_QueryControlCaps` / `AO_QueryControlCaps` 查询支持范围。
+- VQE 是进程内的软件处理链，顺序固定为 HPF → ANR → AGC → EQ → DRC（AO 只有 HPF/ANR/AGC/EQ）。
+  必须在 `EnableChn` 之前用 `SetVqeAttr` 配置，在 `EnableChn` 之后用 `EnableVqe` 打开。
+  ANR 是谱减法噪声抑制，AGC 是对准 -3 dBFS 的慢速自动增益，EQ 是 10 段峰值滤波。
+  AEC 未实现，掩码里带 AEC 会返回 `SYS_ERR_INVAL`。VQE 需要浮点可处理的格式。
+
+## 通道参数、fd、事件与存文件
+
+- `u32UsrFrmDepth`（AI）是用户最多同时借出的帧数，`u32QueueFrames` 是排队帧数，两者决定池大小；
+  0 表示默认值 4。`eDropPolicy` 选丢最旧还是丢最新。
+- 通道映射 `as32ChannelMap` 把输出声道 i 映射到输入声道 `as32ChannelMap[i]`，-1 表示静音，
+  允许重复。要求设备声道模式与映射数量一致，且声道模式为 `NORMAL`。
+- `AI_GetFd` / `AO_GetFd` 返回框架持有的事件 fd：AI 在“有帧可取”时可读，AO 在“发送队列有空位”时可读
+  （两者都是电平语义：取空/送满后立即变为不可读），用 `POLLIN` 等待，适用于 select/poll/epoll；
+  不要关闭或读取，数据路径仍用 `GetFrame` / `SendFrame`（`AIO_NO_BLOCK`）。
+- `AI_GetEventFd` / `AO_GetEventFd` 是设备事件队列的 fd，用 `GetEvent` 取事件（XRUN、设备丢失、
+  排空完成等）；队列满时丢最旧的事件，序号会留下缺口。
+- `AI_SaveFile` 把通道 PCM 原样写入文件（调试用），达到 `u32FileSize` 后自动停止。
+
 ## 与头文件的已知差异
 
-下面的行为与 `include/aio` 头文件的字面定义不同，是有意保留的，条件具备后要改回来。
-
-### `u64UnderrunPeriods` 按断流次数计
-
-- **头文件的定义**：`AoChnStateS.u64UnderrunPeriods` 是通道在活动状态下断流的**周期数**，
-  不含暂停和流结束之后（`ao_type.h`：「channel starved while active, excludes pause/EOS」）。
-- **现在的实现**：每次由「有数据」变成「没数据」记 1 次，不论之后空了多少个周期。例如送入
-  2 帧后停 8 个周期，头文件的定义是 8，现在得到 1。计数不为 0 仍然表示出现过断流。
-- **原因**：本版本没有 `AO_SendEndOfStream`、`AO_DrainChn`、`AO_PauseChn`，框架分不清
-  「应用来不及送数据」和「应用已经送完了」。按周期计的话，播放正常结束后计数会一直增长，
-  这个数字就失去了意义。
-- **什么时候改**：实现了流结束（`AO_SendEndOfStream` 或 `AO_DrainChn`）和暂停
-  （`AO_PauseChn`）之后，改成通道活动期间每个空周期加 1，流结束之后和暂停期间不计。
-- **改的时候要一起动的地方**：
-  - `mpi/aio/ao.c` 的 `ao_chn_pull()`：两处 `u64Underruns++` 现在都由 `bPlaying` 把关，
-    只在断流开始时计一次。
-  - `test/aio/test_aio_ao.c`：`test_underrun` 和 `test_resample` 里对
-    `u64UnderrunPeriods` 的预期值是按次数写的（1、2）。
-  - `test/aio/test_aio_hw.c`：「the channel never starved while sending」这项检查读的是
-    发送结束那一刻的计数，改成按周期计之后仍然成立，但发送结束后的读数会变。
-  - 本节和「播放」一节里的说明。
+无。第一版里 `u64UnderrunPeriods` 按断流次数计的问题已随暂停/流结束接口一起改为按周期计。
 
 ## 测试
 
@@ -180,7 +200,7 @@ AO_EnableReSmp(0, 0, AUDIO_SAMPLE_RATE_16000); /* 该通道接收 16 kHz 的帧 
 
 ```sh
 cmake -S . -B build -DBUILD_ROS2_EXAMPLES=OFF
-cmake --build build --target test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test_aio_alloc
+cmake --build build --target test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test_aio_alloc test_aio_features test_aio_dsp
 ctest --test-dir build -R '^test_aio_' --output-on-failure
 ```
 
@@ -191,5 +211,8 @@ ctest --test-dir build -R '^test_aio_' --output-on-failure
 | `test_aio_ao` | AO 生命周期、起始静音、逐比特播放、断流、帧校验、重采样、XRUN 和设备丢失 |
 | `test_aio_concurrency` | 多线程取帧/送帧、阻塞调用与停用竞争、运行中反复启停 |
 | `test_aio_alloc` | 使能路径上每个内存分配点和线程创建失败时的回滚；使能通道的瞬间设备丢失 |
+| `test_aio_features` | 新增接口：通道参数/映射、音量/静音/声道模式、VQE、存文件、事件、暂停/清空/排空/流结束、位置与延迟、通道音量、混音、fd、模拟增益 |
+| `test_aio_dsp` | 增益与淡变、声道模式、HPF/EQ/AGC/DRC/ANR 与整条 VQE 链的频响和抑制量 |
 
 真实声卡上的检查用 `test_aio_hw`（不注册到 CTest），用法见 `test/aio/test_aio_hw.c` 开头。
+`controls` 子命令在真卡上跑音量/静音/暂停/清空/排空/混音/VQE/存文件/模拟增益这一组接口。
