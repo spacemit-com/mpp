@@ -26,9 +26,11 @@ static int test_mutex_lock(pthread_mutex_t *mutex);
 #define free test_free
 #define pthread_create test_pthread_create
 #define pthread_mutex_lock test_mutex_lock
+#include "../../mpi/aio/aio_codec.c"
 #include "../../mpi/aio/aio_common.c"
 #include "../../mpi/aio/aio_dsp.c"
 #include "../../mpi/aio/aio_event.c"
+#include "../../mpi/aio/aio_ref.c"
 #include "../../mpi/aio/aio_resample.c"
 #include "../../mpi/aio/ai.c"
 #include "../../mpi/aio/ao.c"

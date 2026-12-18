@@ -967,15 +967,15 @@ static void test_stubs(void) {
     REQUIRE_EQ(AI_GetChnParam(0, 0, &stParam), SYS_ERR_OK);
     REQUIRE_EQ(stParam.u32UsrFrmDepth, 4);
     REQUIRE(AI_GetFd(0, 0) >= 0);
-    /* The codec and the AEC reference path stay unimplemented. */
-    REQUIRE_EQ(AI_RegisterEncoder(&s32Val, &stEncoder), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_UnRegisterEncoder(0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_EnableEncChn(0, 0, &stEncAttr), SYS_ERR_INVAL);
+    /* Codec and AEC calls on a channel without them. */
+    REQUIRE_EQ(AI_RegisterEncoder(&s32Val, &stEncoder), SYS_ERR_INVAL); /* zeroed table, built-in type */
+    REQUIRE_EQ(AI_UnRegisterEncoder(0), SYS_ERR_NOT_FOUND);
+    REQUIRE_EQ(AI_EnableEncChn(0, 0, &stEncAttr), SYS_ERR_INVAL); /* points 0 do not match the device */
     REQUIRE_EQ(AI_DisableEncChn(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetStream(0, 0, &stStream, AIO_NO_BLOCK), SYS_ERR_INVAL);
+    REQUIRE_EQ(AI_GetStream(0, 0, &stStream, AIO_NO_BLOCK), SYS_ERR_NOT_INIT);
     REQUIRE_EQ(AI_ReleaseStream(0, 0, &stStream), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_EnableAecRef(0, 1, 0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_DisableAecRef(0, 0), SYS_ERR_INVAL);
+    REQUIRE_EQ(AI_EnableAecRef(0, 1, 0, 0), SYS_ERR_NOT_INIT); /* no AO channel */
+    REQUIRE_EQ(AI_DisableAecRef(0, 0), SYS_ERR_OK);
     /* Device controls. */
     REQUIRE_EQ(AI_SetVolume(0, -6), SYS_ERR_OK);
     REQUIRE_EQ(AI_GetVolume(0, &s32Val), SYS_ERR_OK);
