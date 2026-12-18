@@ -23,15 +23,15 @@ AI（Audio Input）从声卡采集 PCM，AO（Audio Output）向声卡播放 PCM
 | 模拟增益 | `AI_SetAnalogGain` `AI_GetAnalogGain` | `AO_SetAnalogGain` `AO_GetAnalogGain` |
 | 声道模式 | `AI_SetTrackMode` `AI_GetTrackMode` | `AO_SetTrackMode` `AO_GetTrackMode` |
 | VQE | `AI_SetVqeAttr` `AI_GetVqeAttr` `AI_EnableVqe` `AI_DisableVqe` | `AO_SetVqeAttr` `AO_GetVqeAttr` `AO_EnableVqe` `AO_DisableVqe` |
+| 编码器 | `AI_RegisterEncoder` `AI_UnRegisterEncoder` `AI_EnableEncChn` `AI_DisableEncChn` `AI_GetStream` `AI_ReleaseStream` | — |
+| 解码器 | — | `AO_RegisterDecoder` `AO_UnRegisterDecoder` `AO_EnableDecChn` `AO_DisableDecChn` `AO_SendStream` `AO_SendStreamEx` |
+| AEC 参考 | `AI_EnableAecRef` `AI_DisableAecRef`、`AI_GetFrame` 的参考帧 | — |
 | 播放控制 | — | `AO_PauseChn` `AO_ResumeChn` `AO_ClearChnBuf` `AO_DrainChn` `AO_CancelDrainChn` `AO_SendEndOfStream` |
 | 位置/延迟 | — | `AO_QueryDelay` `AO_QueryPlaybackPosition` |
 | 设备发现/事件 | `AI_EnumDevices` `AI_GetEventFd` `AI_GetEvent` `AI_QueryControlCaps` | 同左（`AO_`） |
 | 调试存文件 | `AI_SaveFile` `AI_QueryFileStatus` | — |
 
-尚未实现的只有编解码（`AI_RegisterEncoder` 等 6 个、`AO_RegisterDecoder` 等 6 个）和 AEC 参考
-通路（`AI_EnableAecRef`、`AI_DisableAecRef`）：调用时打印一条错误日志并返回 `SYS_ERR_INVAL`。
-这些桩函数集中在 `mpi/aio/ai_stub.c`、`mpi/aio/ao_stub.c`。`AI_SetVqeAttr` 带 AEC 掩码、或
-指定 AO 参考通道时同样返回 `SYS_ERR_INVAL`。
+头文件里的接口都已实现。
 
 ## 构建
 
@@ -75,7 +75,9 @@ AI_DeInit();
 - 每个通道最多排队 4 帧、最多同时借出 4 帧。队列满时丢弃最旧的未取帧，表现为 `u32Seq` 出现缺口，
   `AI_QueryChnStat` 的 `u64DroppedFrames` 增加。已借出的帧不会被覆盖。
 - 同一设备可以使能多个通道，各自独立取帧；慢的通道只丢自己的帧。
-- `pstAecFrame` 可以传非空，目前恒返回 `bValid = MPP_FALSE`。
+- `AI_EnableAecRef` 之后，`AI_GetFrame` 的 `pstAecFrame` 同时返回与这一帧时间对齐的参考帧
+  （AO 正在播放的 PCM，零拷贝带出，随帧用 `AI_ReleaseFrame` 一起归还）；AO 通道停用或
+  还没有对应周期的数据时 `bValid = MPP_FALSE`。见“AEC 参考”。
 
 完整示例：`sample/sample_ai_record.c`。
 
@@ -135,6 +137,102 @@ AO_EnableReSmp(0, 0, AUDIO_SAMPLE_RATE_16000); /* 该通道接收 16 kHz 的帧 
 - 转换器是加窗 sinc 的带限插值（`mpi/aio/aio_resample.c`），降采样时兼作抗混叠滤波。
   采集帧的 PTS 仍是样点的采集时刻，但帧比不重采样时晚大约一帧送达；播放同理多大约一帧延迟。
 
+## 编码器与解码器
+
+内置编解码器不需要注册：G.711 A-law / µ-law、G.726（16/24/32/40 kbit/s，码字 LSB 优先，
+同 RFC 3551 和 FFmpeg 的 `g726le`）、ADPCM（`ADPCM_TYPE_ORG_DVI4` 无头 nibble 流、
+`ADPCM_TYPE_DVI4` 每帧 4 字节头、`ADPCM_TYPE_IMA` 每块 4 字节 WAV 头，块 8k+1 点）、
+LPCM（S16LE 原样）。其他类型（如 AAC）需要先用 `AI_RegisterEncoder` / `AO_RegisterDecoder`
+注册插件（各最多 8 个）；注销正在被通道使用的插件返回 `SYS_ERR_BUSY`。
+
+### AI 编码器
+
+```c
+AiEncChnAttrS stEnc = {
+    .eCodecType = AUDIO_CODEC_G711A,
+    .u32PtNumPerFrm = 320,   /* 必须等于设备每帧点数 */
+    .u32BufSize = 0,        /* 编码流环缓冲字节数，0 = 默认 */
+    .pValue = NULL,         /* 内置编码器不用 */
+};
+AI_EnableEncChn(0, 0, &stEnc);     /* AI_EnableChn 之后 */
+while (running) {
+    if (AI_GetStream(0, 0, &stStream, 1000) == SYS_ERR_OK) {
+        send(stStream.pu8Data, stStream.u32Len, stStream.u64PTS);
+        AI_ReleaseStream(0, 0, &stStream);
+    }
+}
+AI_DisableEncChn(0, 0);            /* 必须在 AI_DisableChn 之前 */
+```
+
+- 采集线程在 VQE 之后直接编码放入编码流队列，`AI_GetFrame` 的 PCM 输出不受影响，两路并行。
+- 内置编码器要求通道输出为 `S16_LE` 单声道；立体声设备可以用通道映射取一个声道。
+- 编码的是通道输出帧（开启重采样后是重采样之后的帧）；`AiEncChnAttrS` 的每帧点数仍按头文件
+  要求填设备每帧点数。
+- `u32BufSize` 为 0 时默认 4 帧编码输出大小；队列最多 64 帧，满了按 `eDropPolicy`
+  丢最旧或丢最新，丢掉的帧在 `u32Seq` 上留下缺口。`AI_GetStream` / `AI_ReleaseStream`
+  的零拷贝规则和 `AI_GetFrame` 相同。
+- 外部插件的 `pfnEncodeFrm` 返回失败或输出异常时，该帧丢弃并投递 `AUDIO_EVENT_ERROR`
+  （`s32Reason = AI_ERR_ENCODER`）。
+
+### AO 解码器
+
+```c
+AoDecChnAttrS stDec = {
+    .eCodecType = AUDIO_CODEC_G711A,
+    .u32BufSize = 0,                 /* 输入缓冲字节数，默认 4096，最大 16384 */
+    .eMode = AO_DEC_MODE_STREAM,     /* PACK：每次整包；STREAM：任意拆分 */
+    .pValue = NULL,
+};
+AO_EnableDecChn(0, 0, &stDec);       /* AO_EnableChn 之后 */
+AO_SendStream(0, 0, &stStream, MPP_TRUE);
+AO_SendEndOfStream(0, 0, MPP_FALSE); /* 排空后重置解码器，便于连续播放下一段 */
+AO_DrainChn(0, 0, 1000);
+AO_DisableDecChn(0, 0);              /* 必须在 AO_DisableChn 之前 */
+```
+
+- 挂了解码器之后 `AO_SendFrame` 返回 `SYS_ERR_INVAL`，只能送编码数据。解码在调用
+  `AO_SendStream` 的线程里内联执行，解出的帧进入发送队列；输出为 `S16_LE`，解码帧的采样率 /
+  声道数与设备不一致时用 `AO_EnableReSmp` 归一化。
+- `AO_DEC_MODE_PACK` 每次调用必须是一个或多个完整编码帧，不完整的包返回 `AO_ERR_DECODER`
+  并清掉残留、重置解码器；这个包里已经解出的帧不会进入播放队列。`AO_DEC_MODE_STREAM`
+  可以任意拆分，也可以只接收前缀。`AO_SendStreamEx` 用 `*pu32ConsumedBytes` 返回已接收的
+  字节数，未接收的后缀需要重发。
+- 外部解码插件的 `pfnDecodeFrm` 中 `*pu32OutLen` 是写入 `pu16OutBuf` 的总样点数（含所有
+  声道），`*pu32Chns` 必须等于通道的声道数，`*ps32LeftByte` 返回未消费的输入字节数，输入
+  不够一帧时返回 `AO_ERR_BUF_LACK`（PACK 模式下视为坏包）。
+- `AO_SendStream` 不带阻塞：输入缓冲暂时放不下返回 `SYS_ERR_FULL`；单次载荷超过 `u32BufSize`
+  （永远放不下）返回 `SYS_ERR_INVAL`。
+- `AO_SendEndOfStream`：`bInstant = MPP_TRUE` 立即丢弃未解数据并重置解码器；
+  `MPP_FALSE` 保留还没解出的数据，排空时继续解出并播放，队列播完后重置解码器、进入新的
+  播放周期。不足一帧的尾部样点在流结束时丢弃，不会卡住排空。EOS 完成前新的发送返回
+  `SYS_ERR_BUSY`。`AO_ClearChnBuf` 清发送队列的同时清解码缓冲并重置解码器。
+
+## AEC 参考
+
+`AI_EnableAecRef` 把 AO 通道正在播放的 PCM 接到 AI 通道作为回声消除参考（进程内共享环，
+不经过内核）：
+
+```c
+AO_EnableChn(0, 0);
+AI_EnableAecRef(0, 0, 0, 0); /* 必须在 AI_EnableChn 之前，AO 通道要先使能 */
+AI_EnableChn(0, 0);
+while ((AI_GetFrame(0, 0, &stFrame, &stAec, 1000)) == SYS_ERR_OK) {
+    if (stAec.bValid)
+        aec_feed(stAec.stRefFrame.pu8Data, stAec.stRefFrame.u32Len); /* 可选 */
+    process(stFrame.pu8Data, stFrame.u32Len);
+    AI_ReleaseFrame(0, 0, &stFrame, &stAec);
+}
+```
+
+- AO 每个播放周期把该周期的 PCM 连同播放时间（PTS）写入共享环（32 个槽位，后写覆盖旧槽）；
+  AI 按采集帧的 PTS 找时间对齐的槽，拷一份到采集帧的池里随 `AecFrameS.stRefFrame` 返回。
+  参考帧的格式、采样率、声道数、每帧点数都是 AO 通道的；它是包含采集帧首样点 PTS 的那个
+  播放周期，两侧每帧时长不同时只覆盖该周期。参考帧和采集帧一起用 `AI_ReleaseFrame` 归还。
+- AO 通道停用后参考失效（`bValid = MPP_FALSE`），重新使能后自动恢复；`AI_DisableAecRef`
+  必须在 `AI_DisableChn` 之前调用。
+- 使用 VQE 内建 AEC 时不需要 `AI_EnableAecRef`，在 `AI_SetVqeAttr` 里把 AoDev/AoChn 指向 AO
+  通道即可，见下一节。
+
 ## 异常处理
 
 - 声卡溢出/欠载（XRUN）或被系统挂起：设备线程自动恢复并打印限频告警。采集恢复后的第一帧带
@@ -171,10 +269,13 @@ AO_EnableReSmp(0, 0, AUDIO_SAMPLE_RATE_16000); /* 该通道接收 16 kHz 的帧 
 - 模拟增益走声卡的 mixer 控件（`AudioControlCaps` 里报告为 `HW_GAIN_DB` / `HW_MUTE`）。
   声卡没有对应控件时 `Set/GetAnalogGain` 返回 `SYS_ERR_NOT_FOUND`，可先用
   `AI_QueryControlCaps` / `AO_QueryControlCaps` 查询支持范围。
-- VQE 是进程内的软件处理链，顺序固定为 HPF → ANR → AGC → EQ → DRC（AO 只有 HPF/ANR/AGC/EQ）。
-  必须在 `EnableChn` 之前用 `SetVqeAttr` 配置，在 `EnableChn` 之后用 `EnableVqe` 打开。
-  ANR 是谱减法噪声抑制，AGC 是对准 -3 dBFS 的慢速自动增益，EQ 是 10 段峰值滤波。
-  AEC 未实现，掩码里带 AEC 会返回 `SYS_ERR_INVAL`。VQE 需要浮点可处理的格式。
+- VQE 是进程内的软件处理链，顺序固定为 HPF → ANR → AEC → AGC → EQ → DRC（AO 只有
+  HPF/ANR/AGC/EQ）。必须在 `EnableChn` 之前用 `SetVqeAttr` 配置，在 `EnableChn` 之后用
+  `EnableVqe` 打开。ANR 是谱减法噪声抑制，AGC 是对准 -3 dBFS 的慢速自动增益，EQ 是
+  10 段峰值滤波。VQE 需要浮点可处理的格式。
+- AI 的 AEC 是分块频域自适应滤波（10 ms 块，尾长约 64 ms，双讲时降低步长）。掩码带
+  `AIO_VQE_MASK_AEC` 时，`AI_SetVqeAttr` 的 AoDev/AoChn 必须指向已使能的 AO 通道；采集帧按
+  PTS 取 AO 参考帧，两侧采样率不同时内部重采样，参考不可用时 AEC 退化为直通。AO 不支持 AEC。
 
 ## 通道参数、fd、事件与存文件
 
@@ -200,7 +301,7 @@ AO_EnableReSmp(0, 0, AUDIO_SAMPLE_RATE_16000); /* 该通道接收 16 kHz 的帧 
 
 ```sh
 cmake -S . -B build -DBUILD_ROS2_EXAMPLES=OFF
-cmake --build build --target test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test_aio_alloc test_aio_features test_aio_dsp
+cmake --build build --target test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test_aio_alloc test_aio_features test_aio_dsp test_aio_codec test_aio_media
 ctest --test-dir build -R '^test_aio_' --output-on-failure
 ```
 
@@ -212,7 +313,9 @@ ctest --test-dir build -R '^test_aio_' --output-on-failure
 | `test_aio_concurrency` | 多线程取帧/送帧、阻塞调用与停用竞争、运行中反复启停 |
 | `test_aio_alloc` | 使能路径上每个内存分配点和线程创建失败时的回滚；使能通道的瞬间设备丢失 |
 | `test_aio_features` | 新增接口：通道参数/映射、音量/静音/声道模式、VQE、存文件、事件、暂停/清空/排空/流结束、位置与延迟、通道音量、混音、fd、模拟增益 |
-| `test_aio_dsp` | 增益与淡变、声道模式、HPF/EQ/AGC/DRC/ANR 与整条 VQE 链的频响和抑制量 |
+| `test_aio_dsp` | 增益与淡变、声道模式、HPF/EQ/AGC/DRC/ANR/AEC 与整条 VQE 链的频响和抑制量 |
+| `test_aio_codec` | 内置编解码器：G.711、G.726、ADPCM、LPCM 的参考向量逐位比对、往返与参数校验 |
+| `test_aio_media` | 编码器/解码器挂接（插件、内置编解码端到端、流队列、拆包与分包、EOS）与 AEC 参考通路、VQE AEC 回声抑制 |
 
 真实声卡上的检查用 `test_aio_hw`（不注册到 CTest），用法见 `test/aio/test_aio_hw.c` 开头。
 `controls` 子命令在真卡上跑音量/静音/暂停/清空/排空/混音/VQE/存文件/模拟增益这一组接口。

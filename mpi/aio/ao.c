@@ -42,11 +42,27 @@
 #include "aio_dsp.h"
 #include "aio_event.h"
 #include "aio_internal.h"
+#include "aio_codec.h"
+#include "aio_ref.h"
 #include "aio_resample.h"
 
 #define AO_LOG_ERR(fmt, ...) MPP_LOG(MPP_LOG_ERROR, "ao", fmt, ##__VA_ARGS__)
 #define AO_LOG_WARN(fmt, ...) MPP_LOG(MPP_LOG_WARN, "ao", fmt, ##__VA_ARGS__)
 #define AO_LOG_INFO(fmt, ...) MPP_LOG(MPP_LOG_INFO, "ao", fmt, ##__VA_ARGS__)
+
+#define AIO_DEC_BUF_DEFAULT 4096U
+#define AIO_DEC_BUF_MAX 16384U
+#define AO_DEC_PLUGIN_MAX 8U
+
+typedef struct _AoDecPlugin {
+    BOOL bUsed;
+    S32 s32Handle;
+    U32 u32InUse;
+    AoDecoderS stDesc;
+} AoDecPlugin;
+
+static AoDecPlugin g_astAoDec[AO_DEC_PLUGIN_MAX];
+static pthread_mutex_t g_stAoDecLock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ======================== Internal State ======================== */
 
@@ -128,6 +144,32 @@ typedef struct _AoChnCtx {
 
     S32 s32SpaceFd;
     BOOL bSpaceSignaled; /* s32SpaceFd currently readable */
+
+    /* Identity, fixed at init. */
+    U32 u32DevId;
+    U32 u32ChnId;
+
+    /* Decoder attachment (AO_EnableDecChn). */
+    BOOL bDecEnabled;
+    BOOL bDecPlugin;
+    S32 s32DecHandle;
+    AoDecoderS stDecPlugin;
+    VOID *pDecCtx;
+    AioCodec stDecCodec;
+    AoDecMode eDecMode;
+    U32 u32DecBufCap;
+    U8 *pu8DecBuf;   /* coded bytes waiting for the decoder */
+    U32 u32DecLen;
+    U8 *pu8DecStage; /* decoded PCM of the frame being assembled */
+    U32 u32StageLen;
+    U8 *pu8DecTmp;   /* decoded samples not yet staged */
+    U32 u32TmpCap;
+    U32 u32DecTmpLen;
+    U32 u32DecTmpPos;
+    U32 u32DecWaiters;
+    U64 u64DecPtsNs;
+    BOOL bDecPtsSet;
+    BOOL bDecResetPending;
 } AoChnCtx;
 
 typedef struct _AoDevCtx {
@@ -171,6 +213,9 @@ typedef struct _AoDevCtx {
     BOOL bDelayValid;
     U64 u64DeltaNs;
     U64 u64DeltaStampNs;
+    U64 u64StatusTsNs;
+    BOOL bTsValid;
+    U8 *pu8RefTmp; /* one period of a channel, for the reference ring */
 
     atomic_ullong u64Xruns;
     U64 u64LogNs;
@@ -239,6 +284,8 @@ static VOID ao_init_once(VOID) {
             pthread_mutex_init(&g_stAo.astDev[d].astChn[c].stLock, NULL);
             aio_cond_init(&g_stAo.astDev[d].astChn[c].stCond);
             g_stAo.astDev[d].astChn[c].s32SpaceFd = -1;
+            g_stAo.astDev[d].astChn[c].u32DevId = (U32)d;
+            g_stAo.astDev[d].astChn[c].u32ChnId = (U32)c;
             g_stAo.astDev[d].astChn[c].stVolume.fCurrent = 1.0f;
             g_stAo.astDev[d].astChn[c].stVolume.fTarget = 1.0f;
             g_stAo.astDev[d].astChn[c].stMute.fCurrent = 1.0f;
@@ -294,6 +341,272 @@ static VOID ao_chn_pop(AoChnCtx *pstChn) {
     pstChn->u32QueueCnt--;
     pthread_cond_broadcast(&pstChn->stCond);
     ao_chn_sync_space_fd(pstChn);
+}
+
+
+/* ======================== Decoder path ======================== */
+
+static S32 ao_dec_plugin_acquire(AudioCodecType eType, AoDecoderS *pstDesc, S32 *ps32Handle) {
+    S32 i;
+
+    pthread_mutex_lock(&g_stAoDecLock);
+    for (i = 0; i < (S32)AO_DEC_PLUGIN_MAX; i++) {
+        if (g_astAoDec[i].bUsed && g_astAoDec[i].stDesc.eCodecType == eType) {
+            g_astAoDec[i].u32InUse++;
+            *pstDesc = g_astAoDec[i].stDesc;
+            *ps32Handle = g_astAoDec[i].s32Handle;
+            pthread_mutex_unlock(&g_stAoDecLock);
+            return SYS_ERR_OK;
+        }
+    }
+    pthread_mutex_unlock(&g_stAoDecLock);
+
+    return SYS_ERR_NOT_FOUND;
+}
+
+static VOID ao_dec_plugin_release(S32 s32Handle) {
+    S32 i;
+
+    pthread_mutex_lock(&g_stAoDecLock);
+    for (i = 0; i < (S32)AO_DEC_PLUGIN_MAX; i++) {
+        if (g_astAoDec[i].bUsed && g_astAoDec[i].s32Handle == s32Handle) {
+            if (g_astAoDec[i].u32InUse > 0)
+                g_astAoDec[i].u32InUse--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_stAoDecLock);
+}
+
+static VOID ao_dec_reset_codec(AoChnCtx *pstChn) {
+    if (!pstChn->bDecEnabled)
+        return;
+    if (pstChn->bDecPlugin) {
+        if (pstChn->stDecPlugin.pfnResetDecoder != NULL && pstChn->pDecCtx != NULL)
+            (VOID)pstChn->stDecPlugin.pfnResetDecoder(pstChn->pDecCtx);
+    } else {
+        aio_codec_dec_reset(&pstChn->stDecCodec);
+    }
+}
+
+static VOID ao_dec_release_locked(AoChnCtx *pstChn) {
+    if (pstChn->bDecPlugin && pstChn->pDecCtx != NULL && pstChn->stDecPlugin.pfnCloseDecoder != NULL)
+        (VOID)pstChn->stDecPlugin.pfnCloseDecoder(pstChn->pDecCtx);
+    if (pstChn->bDecPlugin && pstChn->s32DecHandle != 0)
+        ao_dec_plugin_release(pstChn->s32DecHandle);
+    pstChn->pDecCtx = NULL;
+    free(pstChn->pu8DecBuf);
+    pstChn->pu8DecBuf = NULL;
+    free(pstChn->pu8DecStage);
+    pstChn->pu8DecStage = NULL;
+    free(pstChn->pu8DecTmp);
+    pstChn->pu8DecTmp = NULL;
+    pstChn->u32DecBufCap = 0;
+    pstChn->u32DecLen = 0;
+    pstChn->u32StageLen = 0;
+    pstChn->u32TmpCap = 0;
+    pstChn->u32DecTmpLen = 0;
+    pstChn->u32DecTmpPos = 0;
+    pstChn->bDecEnabled = MPP_FALSE;
+    pstChn->bDecPlugin = MPP_FALSE;
+    pstChn->s32DecHandle = 0;
+    memset(&pstChn->stDecPlugin, 0, sizeof(pstChn->stDecPlugin));
+    pstChn->bDecPtsSet = MPP_FALSE;
+    pstChn->bDecResetPending = MPP_FALSE;
+}
+
+static VOID ao_dec_push_frame(AoChnCtx *pstChn) {
+    U32 u32Tail = (pstChn->u32QueueHead + pstChn->u32QueueCnt) % pstChn->u32QueueCap;
+
+    memcpy(pstChn->pu8Queue + (size_t)u32Tail * pstChn->u32FrameBytes, pstChn->pu8DecStage, pstChn->u32FrameBytes);
+    pstChn->u32QueueCnt++;
+    if (pstChn->u32QueueCnt > pstChn->u32PeakQueued)
+        pstChn->u32PeakQueued = pstChn->u32QueueCnt;
+    pstChn->u64Accepted += pstChn->u32InFrames;
+    if (!pstChn->bPtsSet) {
+        pstChn->u64FirstPtsNs = pstChn->u64DecPtsNs;
+        pstChn->bPtsSet = MPP_TRUE;
+    }
+    pstChn->u32StageLen = 0;
+    pthread_cond_broadcast(&pstChn->stCond);
+    ao_chn_sync_space_fd(pstChn);
+}
+
+/* Coded bytes of one channel frame when the codec has a fixed frame size. */
+static BOOL ao_dec_pack_frame_bytes(const AoChnCtx *pstChn, U32 *pu32Bytes) {
+    if (pstChn->bDecPlugin)
+        return MPP_FALSE;
+    switch (pstChn->stDecCodec.eType) {
+        case AUDIO_CODEC_G711A:
+        case AUDIO_CODEC_G711U:
+            *pu32Bytes = pstChn->u32InFrames;
+            return MPP_TRUE;
+        case AUDIO_CODEC_LPCM:
+            *pu32Bytes = pstChn->u32InFrames * 2;
+            return MPP_TRUE;
+        case AUDIO_CODEC_G726:
+            *pu32Bytes = pstChn->u32InFrames * pstChn->stDecCodec.stG726.u32Bits / 8;
+            return MPP_TRUE;
+        case AUDIO_CODEC_ADPCM:
+            *pu32Bytes = pstChn->stDecCodec.u32Option == ADPCM_TYPE_ORG_DVI4 ? pstChn->u32InFrames / 2 :
+                pstChn->stDecCodec.u32FrameBytes;
+            return MPP_TRUE;
+        default:
+            return MPP_FALSE;
+    }
+}
+
+/*
+ * Move coded bytes through the decoder into the send queue as far as the
+ * queue has room. *pbBlocked tells that it stopped because the stage and the
+ * send queue are both full; *pbProgress that anything moved.
+ */
+static S32 ao_dec_decode_some(AoChnCtx *pstChn, BOOL *pbProgress, BOOL *pbBlocked) {
+    *pbProgress = MPP_FALSE;
+    *pbBlocked = MPP_FALSE;
+    if (pstChn->eDecMode == AO_DEC_MODE_PACK && pstChn->u32DecLen > 0) {
+        U32 u32FrameBytes = 0;
+
+        if (ao_dec_pack_frame_bytes(pstChn, &u32FrameBytes) &&
+            (u32FrameBytes == 0 || pstChn->u32DecLen % u32FrameBytes != 0)) {
+            AO_LOG_ERR("chn %d: %u bytes are not whole coded frames of %u bytes", pstChn->u32ChnId,
+                pstChn->u32DecLen, u32FrameBytes);
+            return AO_ERR_DECODER;
+        }
+    }
+    for (;;) {
+        if (pstChn->u32StageLen == pstChn->u32FrameBytes) {
+            if (pstChn->u32QueueCnt >= pstChn->u32QueueCap) {
+                *pbBlocked = MPP_TRUE;
+                return SYS_ERR_OK;
+            }
+            ao_dec_push_frame(pstChn);
+            *pbProgress = MPP_TRUE;
+            continue;
+        }
+        if (pstChn->u32DecTmpPos < pstChn->u32DecTmpLen) {
+            U32 u32Avail = pstChn->u32FrameBytes - pstChn->u32StageLen;
+            U32 u32Take = pstChn->u32DecTmpLen - pstChn->u32DecTmpPos;
+
+            if (u32Take > u32Avail)
+                u32Take = u32Avail;
+            memcpy(pstChn->pu8DecStage + pstChn->u32StageLen, pstChn->pu8DecTmp + pstChn->u32DecTmpPos, u32Take);
+            pstChn->u32StageLen += u32Take;
+            pstChn->u32DecTmpPos += u32Take;
+            *pbProgress = MPP_TRUE;
+            continue;
+        }
+        if (pstChn->u32DecLen == 0)
+            return SYS_ERR_OK;
+        if (pstChn->bDecPlugin) {
+            U8 *pu8In = pstChn->pu8DecBuf;
+            S32 s32Left = (S32)pstChn->u32DecLen;
+            U32 u32Out = pstChn->u32TmpCap / 2;
+            U32 u32Chns = 0;
+            S32 s32Ret = pstChn->stDecPlugin.pfnDecodeFrm(pstChn->pDecCtx, &pu8In, &s32Left,
+                (U16 *)pstChn->pu8DecTmp, &u32Out, &u32Chns);
+            U32 u32Consumed;
+
+            if (s32Left < 0 || (U32)s32Left > pstChn->u32DecLen) {
+                AO_LOG_ERR("chn %d: decoder plugin left %d bytes of %u", pstChn->u32ChnId, s32Left, pstChn->u32DecLen);
+                return AO_ERR_DECODER;
+            }
+            u32Consumed = pstChn->u32DecLen - (U32)s32Left;
+            if (u32Consumed > 0) {
+                memmove(pstChn->pu8DecBuf, pstChn->pu8DecBuf + u32Consumed, pstChn->u32DecLen - u32Consumed);
+                pstChn->u32DecLen -= u32Consumed;
+                *pbProgress = MPP_TRUE;
+            }
+            if (s32Ret == AO_ERR_BUF_LACK) {
+                if (u32Consumed == 0) {
+                    /* PACK mode: one call carries whole frames; a packet the
+                     * decoder cannot use is a bad packet, not a wait for more. */
+                    if (pstChn->eDecMode == AO_DEC_MODE_PACK) {
+                        AO_LOG_ERR("chn %d: decoder did not take the %u-byte packet", pstChn->u32ChnId,
+                            pstChn->u32DecLen);
+                        return AO_ERR_DECODER;
+                    }
+                    return SYS_ERR_OK;
+                }
+                continue;
+            }
+            if (s32Ret != SYS_ERR_OK) {
+                AO_LOG_ERR("chn %d: decoder plugin error %d", pstChn->u32ChnId, s32Ret);
+                return AO_ERR_DECODER;
+            }
+            if (u32Out > pstChn->u32TmpCap / 2) {
+                AO_LOG_ERR("chn %d: decoder plugin wrote %u samples", pstChn->u32ChnId, u32Out);
+                return AO_ERR_DECODER;
+            }
+            if (u32Out > 0 && u32Chns != pstChn->u32InChannels) {
+                AO_LOG_ERR("chn %d: decoder produced %u channel(s), the channel has %u", pstChn->u32ChnId, u32Chns,
+                    pstChn->u32InChannels);
+                return AO_ERR_DECODER;
+            }
+            if (u32Out > 0) {
+                pstChn->u32DecTmpLen = u32Out * 2;
+                pstChn->u32DecTmpPos = 0;
+                *pbProgress = MPP_TRUE;
+                continue;
+            }
+            if (u32Consumed == 0)
+                return SYS_ERR_OK;
+            continue;
+        }
+        if (pstChn->stDecCodec.eType == AUDIO_CODEC_ADPCM &&
+            pstChn->stDecCodec.u32Option != ADPCM_TYPE_ORG_DVI4) {
+            U32 u32Need = pstChn->stDecCodec.u32FrameBytes;
+            U32 u32Samples;
+            S32 s32Ret;
+
+            if (u32Need == 0 || pstChn->u32DecLen < u32Need) {
+                if (pstChn->eDecMode == AO_DEC_MODE_PACK) {
+                    AO_LOG_ERR("chn %d: %u bytes are not a whole frame", pstChn->u32ChnId, pstChn->u32DecLen);
+                    return AO_ERR_DECODER;
+                }
+                return SYS_ERR_OK;
+            }
+            u32Samples = aio_codec_dec_samples(&pstChn->stDecCodec, u32Need);
+            if (u32Samples == 0 || u32Samples * 2 > pstChn->u32TmpCap) {
+                AO_LOG_ERR("chn %d: %u coded bytes are not a valid frame", pstChn->u32ChnId, u32Need);
+                return AO_ERR_DECODER;
+            }
+            s32Ret = aio_codec_decode(&pstChn->stDecCodec, pstChn->pu8DecBuf, u32Need, (S16 *)pstChn->pu8DecTmp);
+            if (s32Ret < 0 || (U32)s32Ret != u32Samples) {
+                AO_LOG_ERR("chn %d: decoder rejected a frame of %u bytes", pstChn->u32ChnId, u32Need);
+                return AO_ERR_DECODER;
+            }
+            if (u32Need < pstChn->u32DecLen)
+                memmove(pstChn->pu8DecBuf, pstChn->pu8DecBuf + u32Need, pstChn->u32DecLen - u32Need);
+            pstChn->u32DecLen -= u32Need;
+            pstChn->u32DecTmpLen = u32Samples * 2;
+            pstChn->u32DecTmpPos = 0;
+            *pbProgress = MPP_TRUE;
+            continue;
+        }
+        {
+            U32 u32Samples = aio_codec_dec_samples(&pstChn->stDecCodec, pstChn->u32DecLen);
+            S32 s32Ret;
+
+            if (u32Samples * 2 > pstChn->u32TmpCap) {
+                AO_LOG_ERR("chn %d: decoded data does not fit the decoder buffer", pstChn->u32ChnId);
+                return AO_ERR_DECODER;
+            }
+            s32Ret = aio_codec_decode(&pstChn->stDecCodec, pstChn->pu8DecBuf, pstChn->u32DecLen,
+                (S16 *)pstChn->pu8DecTmp);
+            if (s32Ret < 0 || (U32)s32Ret != u32Samples) {
+                AO_LOG_ERR("chn %d: decoder error %d", pstChn->u32ChnId, s32Ret);
+                return AO_ERR_DECODER;
+            }
+            pstChn->u32DecLen = 0;
+            if (u32Samples > 0) {
+                pstChn->u32DecTmpLen = u32Samples * 2;
+                pstChn->u32DecTmpPos = 0;
+                *pbProgress = MPP_TRUE;
+            }
+            continue;
+        }
+    }
 }
 
 static VOID ao_chn_feed(AoChnCtx *pstChn, const float *pfIn, U32 u32Frames) {
@@ -561,18 +874,24 @@ static VOID ao_dev_update_pos(AoDevCtx *pstDev) {
         pthread_mutex_lock(&pstDev->stPosLock);
         pstDev->s64DelayFrames = stStatus.s64DelayFrames;
         pstDev->bDelayValid = MPP_TRUE;
+        pstDev->u64StatusTsNs = stStatus.u64TimestampNs;
+        pstDev->bTsValid = stStatus.bTimestampValid;
         pstDev->u64PlayedFrames =
             pstDev->u64WrittenFrames > u64Delay ? pstDev->u64WrittenFrames - u64Delay : 0;
         pthread_mutex_unlock(&pstDev->stPosLock);
     } else {
         pthread_mutex_lock(&pstDev->stPosLock);
         pstDev->bDelayValid = MPP_FALSE;
+        pstDev->bTsValid = MPP_FALSE;
         pthread_mutex_unlock(&pstDev->stPosLock);
     }
 }
 
 static BOOL ao_chn_software_empty(const AoChnCtx *pstChn) {
-    return pstChn->u32QueueCnt == 0 && pstChn->u32FifoLen == 0 && !pstChn->bRsDirty;
+    /* Decoder leftovers shorter than a frame cannot be played; a complete
+     * frame in the staging buffer still has to be pushed. */
+    return pstChn->u32QueueCnt == 0 && pstChn->u32FifoLen == 0 && !pstChn->bRsDirty &&
+        pstChn->u32StageLen < pstChn->u32FrameBytes;
 }
 
 /* Complete drains and end-of-stream markers whose last sample has played. */
@@ -588,6 +907,18 @@ static VOID ao_dev_check_drain(AoDevCtx *pstDev) {
         AoChnCtx *pstChn = &pstDev->astChn[c];
 
         pthread_mutex_lock(&pstChn->stLock);
+        if (pstChn->bEnabled && pstChn->bDecEnabled && (pstChn->bDraining || pstChn->bInputEnded)) {
+            BOOL bProg = MPP_FALSE, bBlk = MPP_FALSE;
+            S32 s32Dec = ao_dec_decode_some(pstChn, &bProg, &bBlk);
+
+            if (s32Dec != SYS_ERR_OK) {
+                pstChn->u32DecLen = 0;
+                pstChn->u32StageLen = 0;
+                pstChn->u32DecTmpLen = 0;
+                pstChn->u32DecTmpPos = 0;
+                ao_dec_reset_codec(pstChn);
+            }
+        }
         if (pstChn->bEnabled && ao_chn_software_empty(pstChn) &&
             (!pstChn->bDataSeen || u64Played >= pstChn->u64LastSubmitDevFrame)) {
             if (pstChn->bDraining) {
@@ -607,6 +938,19 @@ static VOID ao_dev_check_drain(AoDevCtx *pstDev) {
                 pstChn->bPtsSet = MPP_FALSE;
                 pstChn->bDataSeen = MPP_FALSE;
                 pstChn->bActive = MPP_FALSE;
+                if (pstChn->bDecEnabled) {
+                    /* A trailing partial frame cannot be played. */
+                    pstChn->u32DecLen = 0;
+                    pstChn->u32StageLen = 0;
+                    pstChn->u32DecTmpLen = 0;
+                    pstChn->u32DecTmpPos = 0;
+                    pstChn->u64DecPtsNs = 0;
+                    pstChn->bDecPtsSet = MPP_FALSE;
+                    if (pstChn->bDecResetPending) {
+                        ao_dec_reset_codec(pstChn);
+                        pstChn->bDecResetPending = MPP_FALSE;
+                    }
+                }
                 pthread_cond_broadcast(&pstChn->stCond);
             }
         }
@@ -655,6 +999,27 @@ static BOOL ao_dev_recover(AoDevCtx *pstDev, S32 s32Err) {
     return MPP_FALSE;
 }
 
+/* Monotonic time at which device frame u64Frame reaches the speaker. */
+static U64 ao_dev_pts_for_frame(AoDevCtx *pstDev, U64 u64Frame) {
+    const U64 u64Rate = (U64)pstDev->stAttr.eSampleRate;
+    U64 u64Pts;
+
+    pthread_mutex_lock(&pstDev->stPosLock);
+    if (pstDev->bDelayValid && pstDev->bTsValid) {
+        S64 s64Delta = (S64)u64Frame - (S64)pstDev->u64PlayedFrames;
+
+        if (s64Delta >= 0)
+            u64Pts = pstDev->u64StatusTsNs + (U64)s64Delta * 1000000000ULL / u64Rate;
+        else
+            u64Pts = pstDev->u64StatusTsNs - (U64)(-s64Delta) * 1000000000ULL / u64Rate;
+    } else {
+        u64Pts = aio_mono_ns();
+    }
+    pthread_mutex_unlock(&pstDev->stPosLock);
+
+    return u64Pts;
+}
+
 static VOID *ao_playback_thread(VOID *pArg) {
     AoDevCtx *pstDev = (AoDevCtx *)pArg;
     const AioAlOps *pstOps = g_stAo.pstOps;
@@ -680,11 +1045,17 @@ static VOID *ao_playback_thread(VOID *pArg) {
             continue;
         }
 
+        S32 s32DevId = (S32)(pstDev - g_stAo.astDev);
+        U64 u64PtsNs;
         AudioTrackMode eTrack;
-        float fGain = ao_dev_gain_step(pstDev, &eTrack);
+        float fGain;
         U32 u32Enabled = 0;
         S32 s32Single = -1;
         BOOL bDirect = MPP_FALSE;
+
+        ao_dev_update_pos(pstDev);
+        u64PtsNs = ao_dev_pts_for_frame(pstDev, pstDev->u64WrittenFrames);
+        fGain = ao_dev_gain_step(pstDev, &eTrack);
 
         for (c = 0; c < AO_MAX_CHN_NUM; c++) {
             pthread_mutex_lock(&pstDev->astChn[c].stLock);
@@ -706,6 +1077,8 @@ static VOID *ao_playback_thread(VOID *pArg) {
                     pstChn->bDataSeen = MPP_TRUE;
                 }
                 bDirect = MPP_TRUE;
+                if (aio_ref_has_readers(s32DevId, s32Single))
+                    aio_ref_publish(s32DevId, s32Single, pstDev->pu8Out, u64PtsNs);
             }
             pthread_mutex_unlock(&pstChn->stLock);
         }
@@ -721,6 +1094,10 @@ static VOID *ao_playback_thread(VOID *pArg) {
                     if (bData) {
                         pstChn->u64LastSubmitDevFrame = pstDev->u64WrittenFrames + u32Period;
                         pstChn->bDataSeen = MPP_TRUE;
+                    }
+                    if (aio_ref_has_readers(s32DevId, c)) {
+                        aio_float_to_pcm(pstChn->pfChn, pstDev->pu8RefTmp, u32Period * u32Ch, pstDev->eFormat);
+                        aio_ref_publish(s32DevId, c, pstDev->pu8RefTmp, u64PtsNs);
                     }
                 }
                 pthread_mutex_unlock(&pstChn->stLock);
@@ -772,6 +1149,7 @@ static VOID *ao_playback_thread(VOID *pArg) {
 static VOID ao_chn_release_resources(AoChnCtx *pstChn) {
     U32 c;
 
+    ao_dec_release_locked(pstChn);
     if (pstChn->s32SpaceFd >= 0) {
         close(pstChn->s32SpaceFd);
         pstChn->s32SpaceFd = -1;
@@ -806,9 +1184,10 @@ static VOID ao_chn_disable(AoChnCtx *pstChn) {
     if (pstChn->bEnabled) {
         pstChn->bEnabled = MPP_FALSE;
         pthread_cond_broadcast(&pstChn->stCond);
-        while (pstChn->u32Waiters > 0)
+        while (pstChn->u32Waiters > 0 || pstChn->u32DecWaiters > 0)
             pthread_cond_wait(&pstChn->stCond, &pstChn->stLock);
         ao_chn_release_resources(pstChn);
+        aio_ref_deactivate((S32)pstChn->u32DevId, (S32)pstChn->u32ChnId);
     }
     pthread_mutex_unlock(&pstChn->stLock);
 }
@@ -829,6 +1208,8 @@ static VOID ao_dev_close(AoDevCtx *pstDev) {
     pstDev->pu8Silence = NULL;
     free(pstDev->pfMix);
     pstDev->pfMix = NULL;
+    free(pstDev->pu8RefTmp);
+    pstDev->pu8RefTmp = NULL;
 }
 
 static VOID ao_dev_disable(AoDevCtx *pstDev) {
@@ -867,6 +1248,8 @@ static VOID ao_dev_reset_cfg(AoDevCtx *pstDev) {
     pstDev->u64WrittenFrames = 0;
     pstDev->u64PlayedFrames = 0;
     pstDev->bDelayValid = MPP_FALSE;
+    pstDev->u64StatusTsNs = 0;
+    pstDev->bTsValid = MPP_FALSE;
     for (c = 0; c < AO_MAX_CHN_NUM; c++) {
         pthread_mutex_lock(&pstDev->astChn[c].stLock);
         pstDev->astChn[c].bReSmp = MPP_FALSE;
@@ -880,6 +1263,9 @@ static VOID ao_dev_reset_cfg(AoDevCtx *pstDev) {
         pstDev->astChn[c].bMuteTarget = MPP_FALSE;
         aio_gain_set(&pstDev->astChn[c].stVolume, 0, 0);
         aio_gain_set(&pstDev->astChn[c].stMute, 0, 0);
+        pstDev->astChn[c].bDecEnabled = MPP_FALSE;
+        pstDev->astChn[c].bDecPtsSet = MPP_FALSE;
+        pstDev->astChn[c].bDecResetPending = MPP_FALSE;
         pthread_mutex_unlock(&pstDev->astChn[c].stLock);
     }
 }
@@ -921,6 +1307,9 @@ S32 AO_DeInit(VOID) {
     atomic_store(&g_stAo.bInited, MPP_FALSE);
     for (d = 0; d < AO_MAX_DEV_NUM; d++)
         ao_dev_reset_cfg(&g_stAo.astDev[d]);
+    pthread_mutex_lock(&g_stAoDecLock);
+    memset(g_astAoDec, 0, sizeof(g_astAoDec));
+    pthread_mutex_unlock(&g_stAoDecLock);
     aio_backend_release();
     g_stAo.pstOps = NULL;
 
@@ -1082,9 +1471,10 @@ S32 AO_EnableDev(AO_DEV AoDev) {
     pstDev->pu8Out = (U8 *)calloc(stCfg.u32PeriodFrames, pstDev->u32FrameBytes);
     pstDev->pu8Silence = (U8 *)calloc(stCfg.u32PeriodFrames, pstDev->u32FrameBytes);
     pstDev->pfMix = (float *)calloc((size_t)stCfg.u32PeriodFrames * stCfg.u32Channels, sizeof(float));
+    pstDev->pu8RefTmp = (U8 *)calloc(stCfg.u32PeriodFrames, pstDev->u32FrameBytes);
     pstDev->s32WakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (pstDev->pu8Out == NULL || pstDev->pu8Silence == NULL || pstDev->pfMix == NULL ||
-        pstDev->s32WakeFd < 0) {
+        pstDev->pu8RefTmp == NULL || pstDev->s32WakeFd < 0) {
         AO_LOG_ERR("dev %d: out of memory", AoDev);
         ao_dev_close(pstDev);
         AO_CTL_LEAVE(SYS_ERR_NOMEM);
@@ -1325,8 +1715,35 @@ S32 AO_EnableChn(AO_DEV AoDev, AO_CHN AoChn) {
     aio_gain_set(&pstChn->stMute, pstChn->bMuteTarget ? AIO_VOLUME_MIN_DB : 0, 0);
     pstChn->bSpaceSignaled = MPP_FALSE;
     ao_chn_sync_space_fd(pstChn);
+    pstChn->bDecEnabled = MPP_FALSE;
+    pstChn->bDecPlugin = MPP_FALSE;
+    pstChn->s32DecHandle = 0;
+    memset(&pstChn->stDecPlugin, 0, sizeof(pstChn->stDecPlugin));
+    pstChn->pDecCtx = NULL;
+    pstChn->u32DecBufCap = 0;
+    pstChn->u32DecLen = 0;
+    pstChn->u32StageLen = 0;
+    pstChn->u32DecTmpLen = 0;
+    pstChn->u32DecTmpPos = 0;
+    pstChn->u32DecWaiters = 0;
+    pstChn->u64DecPtsNs = 0;
+    pstChn->bDecPtsSet = MPP_FALSE;
+    pstChn->bDecResetPending = MPP_FALSE;
     pstChn->bEnabled = MPP_TRUE;
     pthread_mutex_unlock(&pstChn->stLock);
+    {
+        AioRefGeom stRef;
+
+        memset(&stRef, 0, sizeof(stRef));
+        stRef.eFormat = pstDev->eFormat;
+        stRef.eBitWidth = pstDev->stAttr.eBitWidth;
+        stRef.eSoundMode = pstDev->stAttr.eSoundMode;
+        stRef.u32Rate = (U32)pstDev->stAttr.eSampleRate;
+        stRef.u32Channels = u32Ch;
+        stRef.u32Frames = u32Period;
+        stRef.u32SlotBytes = u32Period * pstDev->u32FrameBytes;
+        aio_ref_activate(AoDev, AoChn, &stRef);
+    }
     AO_LOG_INFO("dev %d chn %d enabled: %u Hz, %u points per frame, queue of %u frames", AoDev, AoChn, u32InRate,
         u32InFrames, pstChn->u32QueueCap);
 
@@ -1343,6 +1760,18 @@ S32 AO_DisableChn(AO_DEV AoDev, AO_CHN AoChn) {
     if (ret != SYS_ERR_OK)
         return ret;
 
+    {
+        AoChnCtx *pstChn = &g_stAo.astDev[AoDev].astChn[AoChn];
+        BOOL bDec;
+
+        pthread_mutex_lock(&pstChn->stLock);
+        bDec = pstChn->bDecEnabled;
+        pthread_mutex_unlock(&pstChn->stLock);
+        if (bDec) {
+            AO_LOG_ERR("dev %d chn %d: decoder still attached", AoDev, AoChn);
+            AO_CTL_LEAVE(SYS_ERR_BUSY);
+        }
+    }
     ao_chn_disable(&g_stAo.astDev[AoDev].astChn[AoChn]);
 
     AO_CTL_LEAVE(SYS_ERR_OK);
@@ -1420,6 +1849,11 @@ S32 AO_SendFrame(AO_DEV AoDev, AO_CHN AoChn, const AudioFrameS *pstData, S32 s32
         AO_LOG_ERR("dev %d chn %d is not enabled", AoDev, AoChn);
         return SYS_ERR_NOT_INIT;
     }
+    if (pstChn->bDecEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("dev %d chn %d has a decoder attached, use AO_SendStream", AoDev, AoChn);
+        return SYS_ERR_INVAL;
+    }
     if (pstChn->bDraining || pstChn->bInputEnded) {
         pthread_mutex_unlock(&pstChn->stLock);
         AO_LOG_ERR("dev %d chn %d is draining or ended, no new input", AoDev, AoChn);
@@ -1439,6 +1873,10 @@ S32 AO_SendFrame(AO_DEV AoDev, AO_CHN AoChn, const AudioFrameS *pstData, S32 s32
     for (;;) {
         if (!pstChn->bEnabled || pstChn->bLost) {
             ret = AO_ERR_ABORTED;
+            break;
+        }
+        if (pstChn->bDecEnabled) {
+            ret = SYS_ERR_INVAL;
             break;
         }
         /* The input may have been closed while this call slept. */
@@ -1893,6 +2331,15 @@ S32 AO_ClearChnBuf(AO_DEV AoDev, AO_CHN AoChn) {
     pstChn->u64FirstPtsNs = 0;
     pstChn->bPtsSet = MPP_FALSE;
     pstChn->bDataSeen = MPP_FALSE;
+    if (pstChn->bDecEnabled) {
+        pstChn->u32DecLen = 0;
+        pstChn->u32StageLen = 0;
+        pstChn->u32DecTmpLen = 0;
+        pstChn->u32DecTmpPos = 0;
+        pstChn->u64DecPtsNs = 0;
+        pstChn->bDecPtsSet = MPP_FALSE;
+        ao_dec_reset_codec(pstChn);
+    }
     if (pstChn->bDraining) {
         pstChn->bDraining = MPP_FALSE;
         pstChn->bDrainAborted = MPP_TRUE;
@@ -1946,6 +2393,16 @@ S32 AO_DrainChn(AO_DEV AoDev, AO_CHN AoChn, S32 s32MilliSec) {
     }
     pstChn->bDraining = MPP_TRUE;
     pstChn->bDrainAborted = MPP_FALSE;
+    if (pstChn->bDecEnabled) {
+        BOOL bProg = MPP_FALSE, bBlk = MPP_FALSE;
+        S32 s32Dec = ao_dec_decode_some(pstChn, &bProg, &bBlk);
+
+        if (s32Dec != SYS_ERR_OK) {
+            pstChn->bDraining = MPP_FALSE;
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_CTL_LEAVE(s32Dec);
+        }
+    }
     if (ao_chn_drained(pstDev, pstChn, &bKnown)) {
         pstChn->bDraining = MPP_FALSE;
         pthread_mutex_unlock(&pstChn->stLock);
@@ -1976,6 +2433,15 @@ S32 AO_DrainChn(AO_DEV AoDev, AO_CHN AoChn, S32 s32MilliSec) {
         if (!pstChn->bEnabled) {
             ret = AO_ERR_ABORTED;
             break;
+        }
+        if (pstChn->bDecEnabled && pstChn->bDraining) {
+            BOOL bProg = MPP_FALSE, bBlk = MPP_FALSE;
+            S32 s32Dec = ao_dec_decode_some(pstChn, &bProg, &bBlk);
+
+            if (s32Dec != SYS_ERR_OK) {
+                ret = s32Dec;
+                break;
+            }
         }
         /*
          * The drain state is checked before the epoch. Completing an end of
@@ -2064,10 +2530,461 @@ S32 AO_SendEndOfStream(AO_DEV AoDev, AO_CHN AoChn, BOOL bInstant) {
         if (pstChn->pstRs != NULL)
             aio_resampler_reset(pstChn->pstRs);
     }
+    if (pstChn->bDecEnabled) {
+        if (bInstant) {
+            pstChn->u32DecLen = 0;
+            pstChn->u32StageLen = 0;
+            pstChn->u32DecTmpLen = 0;
+            pstChn->u32DecTmpPos = 0;
+            pstChn->u64DecPtsNs = 0;
+            pstChn->bDecPtsSet = MPP_FALSE;
+            ao_dec_reset_codec(pstChn);
+            pstChn->bDecResetPending = MPP_FALSE;
+        } else {
+            /* Draining decodes what is left; reset the decoder afterwards. */
+            pstChn->bDecResetPending = MPP_TRUE;
+        }
+    }
     pthread_cond_broadcast(&pstChn->stCond);
     pthread_mutex_unlock(&pstChn->stLock);
 
     AO_CTL_LEAVE(SYS_ERR_OK);
+}
+
+/* ======================== Decoder attachment API ======================== */
+
+S32 AO_RegisterDecoder(S32 *ps32Handle, const AoDecoderS *pstDecoder) {
+    S32 i, s32Free = -1;
+
+    if (ps32Handle == NULL || pstDecoder == NULL)
+        return SYS_ERR_INVAL;
+    if (pstDecoder->eCodecType >= AUDIO_CODEC_MAX || aio_codec_builtin(pstDecoder->eCodecType) ||
+        pstDecoder->pfnOpenDecoder == NULL || pstDecoder->pfnDecodeFrm == NULL ||
+        pstDecoder->pfnCloseDecoder == NULL) {
+        AO_LOG_ERR("invalid decoder plugin");
+        return SYS_ERR_INVAL;
+    }
+    pthread_mutex_lock(&g_stAoDecLock);
+    for (i = 0; i < (S32)AO_DEC_PLUGIN_MAX; i++) {
+        if (g_astAoDec[i].bUsed && g_astAoDec[i].stDesc.eCodecType == pstDecoder->eCodecType) {
+            pthread_mutex_unlock(&g_stAoDecLock);
+            return SYS_ERR_EXIST;
+        }
+        if (!g_astAoDec[i].bUsed && s32Free < 0)
+            s32Free = i;
+    }
+    if (s32Free < 0) {
+        pthread_mutex_unlock(&g_stAoDecLock);
+        return SYS_ERR_FULL;
+    }
+    g_astAoDec[s32Free].bUsed = MPP_TRUE;
+    g_astAoDec[s32Free].s32Handle = s32Free + 1;
+    g_astAoDec[s32Free].u32InUse = 0;
+    g_astAoDec[s32Free].stDesc = *pstDecoder;
+    *ps32Handle = g_astAoDec[s32Free].s32Handle;
+    pthread_mutex_unlock(&g_stAoDecLock);
+
+    return SYS_ERR_OK;
+}
+
+S32 AO_UnRegisterDecoder(S32 s32Handle) {
+    S32 i;
+
+    pthread_mutex_lock(&g_stAoDecLock);
+    for (i = 0; i < (S32)AO_DEC_PLUGIN_MAX; i++) {
+        if (g_astAoDec[i].bUsed && g_astAoDec[i].s32Handle == s32Handle) {
+            if (g_astAoDec[i].u32InUse > 0) {
+                pthread_mutex_unlock(&g_stAoDecLock);
+                return SYS_ERR_BUSY;
+            }
+            memset(&g_astAoDec[i], 0, sizeof(g_astAoDec[i]));
+            pthread_mutex_unlock(&g_stAoDecLock);
+            return SYS_ERR_OK;
+        }
+    }
+    pthread_mutex_unlock(&g_stAoDecLock);
+
+    return SYS_ERR_NOT_FOUND;
+}
+
+S32 AO_EnableDecChn(AO_DEV AoDev, AO_CHN AoChn, const AoDecChnAttrS *pstDecAttr) {
+    AoChnCtx *pstChn;
+    S32 ret;
+    BOOL bBuiltin;
+    U32 u32BufCap, u32TmpCap;
+    U32 u32Option = AIO_CODEC_OPT_DEFAULT;
+    AoDecoderS stDesc;
+    S32 s32Handle = 0;
+    VOID *pDecCtx = NULL;
+
+    AO_CHECK_INIT();
+    AO_CHECK_DEV(AoDev);
+    AO_CHECK_CHN(AoChn);
+    AO_CHECK_POINTER(pstDecAttr);
+    if (pstDecAttr->eCodecType >= AUDIO_CODEC_MAX || pstDecAttr->eMode >= AO_DEC_MODE_MAX)
+        return SYS_ERR_INVAL;
+    ret = ao_ctl_enter();
+    if (ret != SYS_ERR_OK)
+        return ret;
+    pstChn = &g_stAo.astDev[AoDev].astChn[AoChn];
+    pthread_mutex_lock(&pstChn->stLock);
+    if (!pstChn->bEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("dev %d chn %d is not enabled", AoDev, AoChn);
+        AO_CTL_LEAVE(SYS_ERR_NOT_INIT);
+    }
+    if (pstChn->bDecEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_CTL_LEAVE(SYS_ERR_BUSY);
+    }
+    if (pstChn->eFormat != AUDIO_PCM_S16_LE) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("chn %d: a decoder needs a 16-bit channel format, not %d", AoChn, (S32)pstChn->eFormat);
+        AO_CTL_LEAVE(SYS_ERR_INVAL);
+    }
+    u32BufCap = pstDecAttr->u32BufSize != 0 ? pstDecAttr->u32BufSize : AIO_DEC_BUF_DEFAULT;
+    if (u32BufCap > AIO_DEC_BUF_MAX) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("chn %d: decoder buffer of %u bytes is too large (max %u)", AoChn, u32BufCap, AIO_DEC_BUF_MAX);
+        AO_CTL_LEAVE(SYS_ERR_INVAL);
+    }
+    bBuiltin = aio_codec_builtin(pstDecAttr->eCodecType);
+    if (bBuiltin) {
+        if (pstChn->u32InChannels != 1) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_LOG_ERR("chn %d: built-in decoders produce one channel, the channel has %u", AoChn,
+                pstChn->u32InChannels);
+            AO_CTL_LEAVE(SYS_ERR_INVAL);
+        }
+        if (pstDecAttr->eCodecType == AUDIO_CODEC_G726 && pstDecAttr->pValue != NULL) {
+            u32Option = (U32)((const AoDecAttrG726S *)pstDecAttr->pValue)->eG726Bps;
+            if (u32Option >= G726_BPS_MAX) {
+                pthread_mutex_unlock(&pstChn->stLock);
+                AO_CTL_LEAVE(SYS_ERR_INVAL);
+            }
+        }
+        if (pstDecAttr->eCodecType == AUDIO_CODEC_ADPCM && pstDecAttr->pValue != NULL) {
+            u32Option = (U32)((const AoDecAttrAdpcmS *)pstDecAttr->pValue)->eAdpcmType;
+            if (u32Option >= ADPCM_TYPE_MAX) {
+                pthread_mutex_unlock(&pstChn->stLock);
+                AO_CTL_LEAVE(SYS_ERR_INVAL);
+            }
+        }
+        ret = aio_codec_dec_open(&pstChn->stDecCodec, pstDecAttr->eCodecType, u32Option, pstChn->u32InFrames,
+            pstDecAttr->eMode == AO_DEC_MODE_STREAM);
+        if (ret != SYS_ERR_OK) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_LOG_ERR("chn %d: codec %d cannot be opened in mode %d", AoChn, (S32)pstDecAttr->eCodecType,
+                (S32)pstDecAttr->eMode);
+            AO_CTL_LEAVE(SYS_ERR_INVAL);
+        }
+    } else {
+        ret = ao_dec_plugin_acquire(pstDecAttr->eCodecType, &stDesc, &s32Handle);
+        if (ret != SYS_ERR_OK) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_LOG_ERR("chn %d: no decoder registered for codec %d", AoChn, (S32)pstDecAttr->eCodecType);
+            AO_CTL_LEAVE(SYS_ERR_NOT_FOUND);
+        }
+        ret = stDesc.pfnOpenDecoder(pstDecAttr->pValue, &pDecCtx);
+        if (ret != SYS_ERR_OK) {
+            ao_dec_plugin_release(s32Handle);
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_CTL_LEAVE(ret < 0 ? ret : SYS_ERR_INVAL);
+        }
+    }
+    u32TmpCap = pstChn->u32FrameBytes;
+    if (8 * u32BufCap + 8 > u32TmpCap)
+        u32TmpCap = 8 * u32BufCap + 8;
+    pstChn->pu8DecBuf = (U8 *)calloc(1, u32BufCap);
+    pstChn->pu8DecStage = (U8 *)calloc(1, pstChn->u32FrameBytes);
+    pstChn->pu8DecTmp = (U8 *)calloc(1, u32TmpCap);
+    if (pstChn->pu8DecBuf == NULL || pstChn->pu8DecStage == NULL || pstChn->pu8DecTmp == NULL) {
+        if (!bBuiltin) {
+            if (pDecCtx != NULL && stDesc.pfnCloseDecoder != NULL)
+                (VOID)stDesc.pfnCloseDecoder(pDecCtx);
+            ao_dec_plugin_release(s32Handle);
+        }
+        free(pstChn->pu8DecBuf);
+        free(pstChn->pu8DecStage);
+        free(pstChn->pu8DecTmp);
+        pstChn->pu8DecBuf = NULL;
+        pstChn->pu8DecStage = NULL;
+        pstChn->pu8DecTmp = NULL;
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_CTL_LEAVE(SYS_ERR_NOMEM);
+    }
+    pstChn->bDecPlugin = !bBuiltin;
+    pstChn->s32DecHandle = s32Handle;
+    if (!bBuiltin)
+        pstChn->stDecPlugin = stDesc;
+    pstChn->pDecCtx = pDecCtx;
+    pstChn->eDecMode = pstDecAttr->eMode;
+    pstChn->u32DecBufCap = u32BufCap;
+    pstChn->u32DecLen = 0;
+    pstChn->u32StageLen = 0;
+    pstChn->u32TmpCap = u32TmpCap;
+    pstChn->u32DecTmpLen = 0;
+    pstChn->u32DecTmpPos = 0;
+    pstChn->u64DecPtsNs = 0;
+    pstChn->bDecPtsSet = MPP_FALSE;
+    pstChn->bDecResetPending = MPP_FALSE;
+    pstChn->bDecEnabled = MPP_TRUE;
+    pthread_mutex_unlock(&pstChn->stLock);
+
+    AO_CTL_LEAVE(SYS_ERR_OK);
+}
+
+S32 AO_DisableDecChn(AO_DEV AoDev, AO_CHN AoChn) {
+    AoChnCtx *pstChn;
+    S32 ret;
+
+    AO_CHECK_INIT();
+    AO_CHECK_DEV(AoDev);
+    AO_CHECK_CHN(AoChn);
+    ret = ao_ctl_enter();
+    if (ret != SYS_ERR_OK)
+        return ret;
+    pstChn = &g_stAo.astDev[AoDev].astChn[AoChn];
+    pthread_mutex_lock(&pstChn->stLock);
+    if (!pstChn->bEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_CTL_LEAVE(SYS_ERR_NOT_INIT);
+    }
+    if (!pstChn->bDecEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_CTL_LEAVE(SYS_ERR_INVAL);
+    }
+    pstChn->bDecEnabled = MPP_FALSE;
+    pthread_cond_broadcast(&pstChn->stCond);
+    while (pstChn->u32DecWaiters > 0)
+        pthread_cond_wait(&pstChn->stCond, &pstChn->stLock);
+    ao_dec_release_locked(pstChn);
+    pthread_mutex_unlock(&pstChn->stLock);
+
+    AO_CTL_LEAVE(SYS_ERR_OK);
+}
+
+S32 AO_SendStreamEx(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, S32 s32MilliSec,
+    U32 *pu32ConsumedBytes) {
+    struct timespec stDeadline;
+    BOOL bTimedOut = MPP_FALSE;
+    AoChnCtx *pstChn;
+    const U8 *pu8Src;
+    U32 u32Len, u32Consumed = 0;
+    S32 ret = SYS_ERR_OK;
+
+    AO_CHECK_INIT();
+    AO_CHECK_DEV(AoDev);
+    AO_CHECK_CHN(AoChn);
+    AO_CHECK_POINTER(pstStream);
+    AO_CHECK_POINTER(pu32ConsumedBytes);
+    *pu32ConsumedBytes = 0;
+    if (s32MilliSec < AIO_BLOCK_INFINITE) {
+        AO_LOG_ERR("invalid timeout %d", s32MilliSec);
+        return SYS_ERR_INVAL;
+    }
+    if (pstStream->pu8Data == NULL && pstStream->u32Len > 0)
+        return SYS_ERR_INVAL;
+    pthread_once(&g_stAoOnce, ao_init_once);
+    if (s32MilliSec > 0)
+        aio_deadline(&stDeadline, s32MilliSec);
+    pstChn = &g_stAo.astDev[AoDev].astChn[AoChn];
+    pthread_mutex_lock(&pstChn->stLock);
+    if (!pstChn->bEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("dev %d chn %d is not enabled", AoDev, AoChn);
+        return SYS_ERR_NOT_INIT;
+    }
+    if (!pstChn->bDecEnabled) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("dev %d chn %d has no decoder attached", AoDev, AoChn);
+        return SYS_ERR_INVAL;
+    }
+    if (pstChn->bDraining || pstChn->bInputEnded) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        AO_LOG_ERR("dev %d chn %d is draining or ended, no new input", AoDev, AoChn);
+        return SYS_ERR_BUSY;
+    }
+    u32Len = pstStream->u32Len;
+    pu8Src = pstStream->pu8Data;
+    if (u32Len == 0) {
+        pthread_mutex_unlock(&pstChn->stLock);
+        return SYS_ERR_OK;
+    }
+    if (!pstChn->bDecPtsSet) {
+        pstChn->u64DecPtsNs = pstStream->u64PTS * AIO_NS_PER_MS;
+        pstChn->bDecPtsSet = MPP_TRUE;
+    }
+    pstChn->u32DecWaiters++;
+    for (;;) {
+        BOOL bProgress = MPP_FALSE, bBlocked = MPP_FALSE;
+        U32 u32QueueBefore = pstChn->u32QueueCnt;
+        BOOL bPtsSetBefore = pstChn->bPtsSet;
+
+        if (!pstChn->bEnabled || pstChn->bLost) {
+            ret = AO_ERR_ABORTED;
+            break;
+        }
+        if (!pstChn->bDecEnabled) {
+            ret = AO_ERR_ABORTED;
+            break;
+        }
+        if (pstChn->bDraining || pstChn->bInputEnded) {
+            ret = SYS_ERR_BUSY;
+            break;
+        }
+        ret = ao_dec_decode_some(pstChn, &bProgress, &bBlocked);
+        if (ret != SYS_ERR_OK) {
+            if (ret == AO_ERR_DECODER) {
+                /* PACK: frames decoded from the rejected packet must not play. */
+                if (pstChn->eDecMode == AO_DEC_MODE_PACK) {
+                    while (pstChn->u32QueueCnt > u32QueueBefore) {
+                        pstChn->u32QueueCnt--;
+                        if (pstChn->u64Accepted >= pstChn->u32InFrames)
+                            pstChn->u64Accepted -= pstChn->u32InFrames;
+                    }
+                    if (!bPtsSetBefore) {
+                        pstChn->bPtsSet = MPP_FALSE;
+                        pstChn->u64FirstPtsNs = 0;
+                    }
+                    ao_chn_sync_space_fd(pstChn);
+                }
+                /* The bytes are consumed: do not leave them in the buffer for
+                 * the next stream, and start the decoder from scratch. */
+                pstChn->u32DecLen = 0;
+                pstChn->u32StageLen = 0;
+                pstChn->u32DecTmpLen = 0;
+                pstChn->u32DecTmpPos = 0;
+                ao_dec_reset_codec(pstChn);
+            }
+            break;
+        }
+        if (u32Consumed < u32Len) {
+            U32 u32Rem = u32Len - u32Consumed;
+            U32 u32Space = pstChn->u32DecBufCap - pstChn->u32DecLen;
+
+            if (pstChn->eDecMode == AO_DEC_MODE_PACK) {
+                if (u32Rem > pstChn->u32DecBufCap) {
+                    ret = SYS_ERR_INVAL;
+                    break;
+                }
+                if (pstChn->u32DecLen == 0) {
+                    memcpy(pstChn->pu8DecBuf, pu8Src + u32Consumed, u32Rem);
+                    pstChn->u32DecLen = u32Rem;
+                    u32Consumed = u32Len;
+                    bProgress = MPP_TRUE;
+                }
+            } else {
+                U32 u32Take = u32Rem < u32Space ? u32Rem : u32Space;
+
+                if (u32Take > 0) {
+                    memcpy(pstChn->pu8DecBuf + pstChn->u32DecLen, pu8Src + u32Consumed, u32Take);
+                    pstChn->u32DecLen += u32Take;
+                    u32Consumed += u32Take;
+                    bProgress = MPP_TRUE;
+                }
+            }
+        }
+        if (u32Consumed == u32Len && !bProgress) {
+            if (!bBlocked)
+                break;
+        } else if (!bProgress) {
+            if (!bBlocked) {
+                if (u32Consumed == u32Len)
+                    break;
+                ret = AO_ERR_DECODER;
+                break;
+            }
+        }
+        if (!bProgress) {
+            if (bTimedOut || s32MilliSec == AIO_NO_BLOCK) {
+                ret = SYS_ERR_TIMEOUT;
+                break;
+            }
+            if (s32MilliSec == AIO_BLOCK_INFINITE) {
+                pthread_cond_wait(&pstChn->stCond, &pstChn->stLock);
+            } else if (pthread_cond_timedwait(&pstChn->stCond, &pstChn->stLock, &stDeadline) == ETIMEDOUT) {
+                bTimedOut = MPP_TRUE;
+            }
+        }
+    }
+    *pu32ConsumedBytes = u32Consumed;
+    pstChn->u32DecWaiters--;
+    if (!pstChn->bEnabled || !pstChn->bDecEnabled)
+        pthread_cond_broadcast(&pstChn->stCond);
+    pthread_mutex_unlock(&pstChn->stLock);
+
+    return ret;
+}
+
+S32 AO_SendStream(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, BOOL bBlock) {
+    U32 u32Consumed = 0;
+    S32 ret;
+
+    if (!bBlock) {
+        AoChnCtx *pstChn;
+        U32 u32Len;
+
+        AO_CHECK_INIT();
+        AO_CHECK_DEV(AoDev);
+        AO_CHECK_CHN(AoChn);
+        AO_CHECK_POINTER(pstStream);
+        if (pstStream->pu8Data == NULL && pstStream->u32Len > 0)
+            return SYS_ERR_INVAL;
+        pthread_once(&g_stAoOnce, ao_init_once);
+        pstChn = &g_stAo.astDev[AoDev].astChn[AoChn];
+        pthread_mutex_lock(&pstChn->stLock);
+        if (!pstChn->bEnabled) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            return SYS_ERR_NOT_INIT;
+        }
+        if (!pstChn->bDecEnabled) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            return SYS_ERR_INVAL;
+        }
+        if (pstChn->bDraining || pstChn->bInputEnded) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            return SYS_ERR_BUSY;
+        }
+        u32Len = pstStream->u32Len;
+        if (u32Len > pstChn->u32DecBufCap) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_LOG_ERR("dev %d chn %d: %u bytes exceed the decoder input buffer of %u", AoDev, AoChn, u32Len,
+                pstChn->u32DecBufCap);
+            return SYS_ERR_INVAL;
+        }
+        if ((pstChn->eDecMode == AO_DEC_MODE_PACK && pstChn->u32DecLen != 0) ||
+            (pstChn->eDecMode == AO_DEC_MODE_STREAM && pstChn->u32DecBufCap - pstChn->u32DecLen < u32Len)) {
+            pthread_mutex_unlock(&pstChn->stLock);
+            AO_LOG_ERR("dev %d chn %d: decoder input buffer has no room for %u bytes", AoDev, AoChn, u32Len);
+            return SYS_ERR_FULL;
+        }
+        pthread_mutex_unlock(&pstChn->stLock);
+    }
+    ret = AO_SendStreamEx(AoDev, AoChn, pstStream, bBlock ? AIO_BLOCK_INFINITE : AIO_NO_BLOCK, &u32Consumed);
+    if (ret == SYS_ERR_TIMEOUT && u32Consumed == pstStream->u32Len)
+        return SYS_ERR_OK;
+    if (ret == SYS_ERR_TIMEOUT)
+        return SYS_ERR_FULL;
+
+    return ret;
+}
+
+BOOL aio_ao_chn_enabled(S32 s32AoDev, S32 s32AoChn) {
+    AoChnCtx *pstChn;
+    BOOL bEnabled;
+
+    if (s32AoDev < 0 || s32AoDev >= AO_MAX_DEV_NUM || s32AoChn < 0 || s32AoChn >= AO_MAX_CHN_NUM)
+        return MPP_FALSE;
+    if (!atomic_load(&g_stAo.bInited))
+        return MPP_FALSE;
+    pthread_once(&g_stAoOnce, ao_init_once);
+    pstChn = &g_stAo.astDev[s32AoDev].astChn[s32AoChn];
+    pthread_mutex_lock(&pstChn->stLock);
+    bEnabled = pstChn->bEnabled;
+    pthread_mutex_unlock(&pstChn->stLock);
+
+    return bEnabled;
 }
 
 S32 AO_QueryDelay(AO_DEV AoDev, AO_CHN AoChn, AoDelayS *pstDelay) {

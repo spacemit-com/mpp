@@ -323,8 +323,9 @@ static void test_vqe_chain(void) {
     }
     REQUIRE(fabsf(afBuf[479]) < 0.1f);
 
-    /* AEC and unknown bits are rejected for capture; playback is narrower. */
-    REQUIRE(!aio_vqe_mask_supported(AIO_VQE_MASK_AEC, MPP_TRUE));
+    /* AEC is capture only; unknown bits are rejected; playback is narrower. */
+    REQUIRE(aio_vqe_mask_supported(AIO_VQE_MASK_AEC, MPP_TRUE));
+    REQUIRE(!aio_vqe_mask_supported(AIO_VQE_MASK_AEC, MPP_FALSE));
     REQUIRE(aio_vqe_mask_supported(AIO_VQE_MASK_ANR | AIO_VQE_MASK_DRC, MPP_TRUE));
     REQUIRE(!aio_vqe_mask_supported(AIO_VQE_MASK_DRC, MPP_FALSE));
     REQUIRE(aio_vqe_mask_supported(AIO_VQE_MASK_HPF | AIO_VQE_MASK_EQ, MPP_FALSE));

@@ -6,13 +6,13 @@
 
 set(AIO_SRCS
     ai.c
-    ai_stub.c
     ao.c
-    ao_stub.c
     aio_backend.c
+    aio_codec.c
     aio_common.c
     aio_dsp.c
     aio_event.c
+    aio_ref.c
     aio_resample.c
 )
 

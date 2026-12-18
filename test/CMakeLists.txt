@@ -345,15 +345,15 @@ set(TEST_AIO_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/aio/fake)
 set(TEST_AIO_CORE_SRCS
     ${CMAKE_SOURCE_DIR}/mpi/aio/ai.c
-    ${CMAKE_SOURCE_DIR}/mpi/aio/ai_stub.c
     ${CMAKE_SOURCE_DIR}/mpi/aio/ao.c
-    ${CMAKE_SOURCE_DIR}/mpi/aio/ao_stub.c
+    ${CMAKE_SOURCE_DIR}/mpi/aio/aio_codec.c
     ${CMAKE_SOURCE_DIR}/mpi/aio/aio_common.c
     ${CMAKE_SOURCE_DIR}/mpi/aio/aio_dsp.c
     ${CMAKE_SOURCE_DIR}/mpi/aio/aio_event.c
+    ${CMAKE_SOURCE_DIR}/mpi/aio/aio_ref.c
     ${CMAKE_SOURCE_DIR}/mpi/aio/aio_resample.c
     aio/fake/aio_fake_backend.c)
-foreach(name test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test_aio_features)
+foreach(name test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test_aio_features test_aio_media)
     add_executable(${name} aio/${name}.c ${TEST_AIO_CORE_SRCS})
     target_compile_definitions(${name} PRIVATE ${MPP_TEST_COMMON_DEFS})
     target_include_directories(${name} PRIVATE ${TEST_AIO_INCLUDE_DIRS})
@@ -363,6 +363,14 @@ foreach(name test_aio_resample test_aio_ai test_aio_ao test_aio_concurrency test
 endforeach()
 
 # In-process DSP unit tests: no pcm backend is involved.
+add_executable(test_aio_codec aio/test_aio_codec.c
+    ${CMAKE_SOURCE_DIR}/mpi/aio/aio_codec.c)
+target_compile_definitions(test_aio_codec PRIVATE ${MPP_TEST_COMMON_DEFS})
+target_include_directories(test_aio_codec PRIVATE ${TEST_AIO_INCLUDE_DIRS})
+target_link_libraries(test_aio_codec PRIVATE utils m)
+add_test(NAME test_aio_codec COMMAND $<TARGET_FILE:test_aio_codec>)
+set_tests_properties(test_aio_codec PROPERTIES TIMEOUT 120)
+
 add_executable(test_aio_dsp aio/test_aio_dsp.c
     ${CMAKE_SOURCE_DIR}/mpi/aio/aio_dsp.c)
 target_compile_definitions(test_aio_dsp PRIVATE ${MPP_TEST_COMMON_DEFS})
