@@ -428,6 +428,223 @@ static S32 alsa_pcm_get_status(AioAlPcm *pstPcm, AioAlPcmStatus *pstStatus) {
     return AIO_AL_OK;
 }
 
+/* ======================== Analog controls ======================== */
+
+static snd_mixer_elem_t *alsa_mixer_find(snd_mixer_t *pstMixer, AioAlDir eDir) {
+    snd_mixer_elem_t *pstElem;
+    snd_mixer_elem_t *pstFit = NULL;
+    int i;
+
+    for (pstElem = snd_mixer_first_elem(pstMixer); pstElem != NULL; pstElem = snd_mixer_elem_next(pstElem)) {
+        int bOk;
+
+        if (!snd_mixer_selem_is_active(pstElem))
+            continue;
+        bOk = eDir == AIO_AL_DIR_CAPTURE ? snd_mixer_selem_has_capture_volume(pstElem) :
+            snd_mixer_selem_has_playback_volume(pstElem);
+        if (!bOk)
+            continue;
+        /* Prefer the codec volume control over incidental ones. */
+        if (pstFit == NULL)
+            pstFit = pstElem;
+        if (strstr(snd_mixer_selem_get_name(pstElem), eDir == AIO_AL_DIR_CAPTURE ? "Capture" : "Playback") != NULL) {
+            pstFit = pstElem;
+            break;
+        }
+        for (i = 0; i < 4 && pstFit == pstElem; i++) {
+            /* keep the first candidate */
+        }
+    }
+
+    return pstFit;
+}
+
+static S32 alsa_mixer_open(S32 s32Card, AioAlDir eDir, snd_mixer_t **ppstMixer, snd_mixer_elem_t **ppstElem) {
+    char szDev[32];
+    snd_mixer_t *pstMixer = NULL;
+    S32 err;
+
+    if (s32Card < 0)
+        return AIO_AL_ERR_NOENT;
+    err = snd_mixer_open(&pstMixer, 0);
+    if (err < 0)
+        return alsa_map_err(err);
+    snprintf(szDev, sizeof(szDev), "hw:%d", s32Card);
+    err = snd_mixer_attach(pstMixer, szDev);
+    if (err < 0) {
+        snd_mixer_close(pstMixer);
+        return alsa_map_err(err);
+    }
+    err = snd_mixer_selem_register(pstMixer, NULL, NULL);
+    if (err >= 0)
+        err = snd_mixer_load(pstMixer);
+    if (err < 0) {
+        snd_mixer_close(pstMixer);
+        return alsa_map_err(err);
+    }
+    *ppstElem = alsa_mixer_find(pstMixer, eDir);
+    if (*ppstElem == NULL) {
+        snd_mixer_close(pstMixer);
+        return AIO_AL_ERR_UNSUP;
+    }
+    *ppstMixer = pstMixer;
+
+    return AIO_AL_OK;
+}
+
+static S32 alsa_mixer_get_range(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstRange) {
+    snd_mixer_elem_t *pstElem;
+    snd_mixer_t *pstMixer;
+    long lMin, lMax;
+    S32 err;
+
+    err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
+    if (err != AIO_AL_OK)
+        return err;
+    err = eDir == AIO_AL_DIR_CAPTURE ? snd_mixer_selem_get_capture_dB_range(pstElem, &lMin, &lMax) :
+        snd_mixer_selem_get_playback_dB_range(pstElem, &lMin, &lMax);
+    snd_mixer_close(pstMixer);
+    if (err < 0)
+        return AIO_AL_ERR_UNSUP;
+    memset(pstRange, 0, sizeof(*pstRange));
+    /* alsa-lib reports centi-dB; the public structure uses whole dB. */
+    pstRange->s32MinGain = (S32)(lMin / 100);
+    pstRange->s32MaxGain = (S32)(lMax / 100);
+
+    return AIO_AL_OK;
+}
+
+static S32 alsa_mixer_get_gain(S32 s32Card, AioAlDir eDir, AudioAnalogGainS *pstGain) {
+    snd_mixer_elem_t *pstElem;
+    snd_mixer_t *pstMixer;
+    long lDb;
+    S32 err;
+
+    err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
+    if (err != AIO_AL_OK)
+        return err;
+    memset(pstGain, 0, sizeof(*pstGain));
+    err = eDir == AIO_AL_DIR_CAPTURE ?
+        snd_mixer_selem_get_capture_dB(pstElem, SND_MIXER_SCHN_FRONT_LEFT, &lDb) :
+        snd_mixer_selem_get_playback_dB(pstElem, SND_MIXER_SCHN_FRONT_LEFT, &lDb);
+    if (err >= 0) {
+        pstGain->s32LeftValue = (S32)(lDb / 100);
+        pstGain->s32RightValue = pstGain->s32LeftValue;
+    } else {
+        snd_mixer_close(pstMixer);
+        return AIO_AL_ERR_UNSUP;
+    }
+    snd_mixer_close(pstMixer);
+
+    {
+        AudioAnalogGainS stRange;
+
+        if (alsa_mixer_get_range(s32Card, eDir, &stRange) == AIO_AL_OK) {
+            pstGain->s32MinGain = stRange.s32MinGain;
+            pstGain->s32MaxGain = stRange.s32MaxGain;
+        }
+    }
+
+    return AIO_AL_OK;
+}
+
+static S32 alsa_mixer_set_gain(S32 s32Card, AioAlDir eDir, const AudioAnalogGainS *pstGain) {
+    snd_mixer_elem_t *pstElem;
+    snd_mixer_t *pstMixer;
+    S32 err, ch;
+
+    err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
+    if (err != AIO_AL_OK)
+        return err;
+    for (ch = SND_MIXER_SCHN_FRONT_LEFT; ch <= SND_MIXER_SCHN_LAST; ch++) {
+        S32 s32Db = ch == SND_MIXER_SCHN_FRONT_RIGHT ? pstGain->s32RightValue : pstGain->s32LeftValue;
+
+        if (eDir == AIO_AL_DIR_CAPTURE) {
+            if (!snd_mixer_selem_has_capture_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
+                continue;
+            err = snd_mixer_selem_set_capture_dB(pstElem, (snd_mixer_selem_channel_id_t)ch, (long)s32Db * 100, -1);
+        } else {
+            if (!snd_mixer_selem_has_playback_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
+                continue;
+            err = snd_mixer_selem_set_playback_dB(pstElem, (snd_mixer_selem_channel_id_t)ch, (long)s32Db * 100, -1);
+        }
+        if (err < 0) {
+            snd_mixer_close(pstMixer);
+            return alsa_map_err(err);
+        }
+    }
+    snd_mixer_close(pstMixer);
+
+    return AIO_AL_OK;
+}
+
+/* Does the element that carries the volume also have a mute switch? */
+static BOOL alsa_mixer_has_switch(snd_mixer_elem_t *pstElem, AioAlDir eDir) {
+    return (eDir == AIO_AL_DIR_CAPTURE ? snd_mixer_selem_has_capture_switch(pstElem) :
+        snd_mixer_selem_has_playback_switch(pstElem)) != 0;
+}
+
+/*
+ * Both mute ops return AIO_AL_ERR_UNSUP when the volume element has no switch,
+ * so that a card with a volume control only never reports a mute it cannot do.
+ */
+static S32 alsa_mixer_get_mute(S32 s32Card, AioAlDir eDir, BOOL *pbMute) {
+    snd_mixer_elem_t *pstElem;
+    snd_mixer_t *pstMixer;
+    int iVal = 0;
+    S32 err;
+
+    err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
+    if (err != AIO_AL_OK)
+        return err;
+    if (!alsa_mixer_has_switch(pstElem, eDir)) {
+        snd_mixer_close(pstMixer);
+        return AIO_AL_ERR_UNSUP;
+    }
+    err = eDir == AIO_AL_DIR_CAPTURE ?
+        snd_mixer_selem_get_capture_switch(pstElem, SND_MIXER_SCHN_FRONT_LEFT, &iVal) :
+        snd_mixer_selem_get_playback_switch(pstElem, SND_MIXER_SCHN_FRONT_LEFT, &iVal);
+    snd_mixer_close(pstMixer);
+    if (err < 0)
+        return AIO_AL_ERR_UNSUP;
+    *pbMute = iVal == 0 ? MPP_TRUE : MPP_FALSE;
+
+    return AIO_AL_OK;
+}
+
+static S32 alsa_mixer_set_mute(S32 s32Card, AioAlDir eDir, BOOL bMute) {
+    snd_mixer_elem_t *pstElem;
+    snd_mixer_t *pstMixer;
+    S32 err, ch;
+    int iVal = bMute ? 0 : 1;
+
+    err = alsa_mixer_open(s32Card, eDir, &pstMixer, &pstElem);
+    if (err != AIO_AL_OK)
+        return err;
+    if (!alsa_mixer_has_switch(pstElem, eDir)) {
+        snd_mixer_close(pstMixer);
+        return AIO_AL_ERR_UNSUP;
+    }
+    for (ch = SND_MIXER_SCHN_FRONT_LEFT; ch <= SND_MIXER_SCHN_LAST; ch++) {
+        if (eDir == AIO_AL_DIR_CAPTURE) {
+            if (!snd_mixer_selem_has_capture_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
+                continue;
+            err = snd_mixer_selem_set_capture_switch(pstElem, (snd_mixer_selem_channel_id_t)ch, iVal);
+        } else {
+            if (!snd_mixer_selem_has_playback_channel(pstElem, (snd_mixer_selem_channel_id_t)ch))
+                continue;
+            err = snd_mixer_selem_set_playback_switch(pstElem, (snd_mixer_selem_channel_id_t)ch, iVal);
+        }
+        if (err < 0) {
+            snd_mixer_close(pstMixer);
+            return alsa_map_err(err);
+        }
+    }
+    snd_mixer_close(pstMixer);
+
+    return AIO_AL_OK;
+}
+
 static const AioAlOps g_stAlsaOps = {
     .init = alsa_init,
     .deinit = alsa_deinit,
@@ -440,6 +657,11 @@ static const AioAlOps g_stAlsaOps = {
     .pcm_write = alsa_pcm_write,
     .pcm_recover = alsa_pcm_recover,
     .pcm_get_status = alsa_pcm_get_status,
+    .mixer_get_range = alsa_mixer_get_range,
+    .mixer_get_gain = alsa_mixer_get_gain,
+    .mixer_set_gain = alsa_mixer_set_gain,
+    .mixer_get_mute = alsa_mixer_get_mute,
+    .mixer_set_mute = alsa_mixer_set_mute,
 };
 
 const AioAlOps *al_aio_get_ops(void) {

@@ -317,12 +317,30 @@ VOID aio_pcm_to_float(const VOID *pSrc, float *pfDst, U32 u32Samples, AudioPcmFo
     U32 i;
 
     switch (eFormat) {
+        case AUDIO_PCM_U8:
+            for (i = 0; i < u32Samples; i++)
+                pfDst[i] = ((float)pu8Src[i] - 128.0f) * (1.0f / 128.0f);
+            break;
+        case AUDIO_PCM_S8:
+            for (i = 0; i < u32Samples; i++)
+                pfDst[i] = (float)(int8_t)pu8Src[i] * (1.0f / 128.0f);
+            break;
         case AUDIO_PCM_S16_LE:
             for (i = 0; i < u32Samples; i++) {
                 int16_t s16;
 
                 memcpy(&s16, pu8Src + (size_t)i * 2, 2);
                 pfDst[i] = (float)s16 * (1.0f / 32768.0f);
+            }
+            break;
+        case AUDIO_PCM_S24_3LE:
+            for (i = 0; i < u32Samples; i++) {
+                const U8 *p = pu8Src + (size_t)i * 3;
+                int32_t s32 = (int32_t)((U32)p[0] | ((U32)p[1] << 8) | ((U32)p[2] << 16));
+
+                /* Sign-extend the 24-bit value. */
+                s32 = (s32 ^ 0x800000) - 0x800000;
+                pfDst[i] = (float)s32 * (1.0f / 8388608.0f);
             }
             break;
         case AUDIO_PCM_S24_4LE:
@@ -356,6 +374,37 @@ VOID aio_float_to_pcm(const float *pfSrc, VOID *pDst, U32 u32Samples, AudioPcmFo
     U32 i;
 
     switch (eFormat) {
+        case AUDIO_PCM_U8:
+            for (i = 0; i < u32Samples; i++) {
+                float f = pfSrc[i] * 128.0f + 128.0f;
+                int32_t v;
+
+                /* NaN is silence; any finite value at or below 0 is code 0. */
+                if (f != f)
+                    v = 128;
+                else if (f <= 0.0f)
+                    v = 0;
+                else if (f >= 255.0f)
+                    v = 255;
+                else
+                    v = (int32_t)lrintf(f);
+                pu8Dst[i] = (U8)v;
+            }
+            break;
+        case AUDIO_PCM_S8:
+            for (i = 0; i < u32Samples; i++) {
+                float f = pfSrc[i] * 128.0f;
+                int32_t v;
+
+                if (!(f > -128.0f))
+                    v = (f < 0.0f) ? -128 : 0;
+                else if (f >= 127.0f)
+                    v = 127;
+                else
+                    v = (int32_t)lrintf(f);
+                pu8Dst[i] = (U8)(int8_t)v;
+            }
+            break;
         case AUDIO_PCM_S16_LE:
             for (i = 0; i < u32Samples; i++) {
                 float f = pfSrc[i] * 32768.0f;
@@ -369,6 +418,23 @@ VOID aio_float_to_pcm(const float *pfSrc, VOID *pDst, U32 u32Samples, AudioPcmFo
                 else
                     s16 = (int16_t)lrintf(f);
                 memcpy(pu8Dst + (size_t)i * 2, &s16, 2);
+            }
+            break;
+        case AUDIO_PCM_S24_3LE:
+            for (i = 0; i < u32Samples; i++) {
+                float f = pfSrc[i] * 8388608.0f;
+                int32_t s32;
+                U8 *p = pu8Dst + (size_t)i * 3;
+
+                if (!(f > -8388608.0f))
+                    s32 = (f < 0.0f) ? -8388608 : 0;
+                else if (f >= 8388607.0f)
+                    s32 = 8388607;
+                else
+                    s32 = (int32_t)lrintf(f);
+                p[0] = (U8)((U32)s32 & 0xFF);
+                p[1] = (U8)(((U32)s32 >> 8) & 0xFF);
+                p[2] = (U8)(((U32)s32 >> 16) & 0xFF);
             }
             break;
         case AUDIO_PCM_S24_4LE:

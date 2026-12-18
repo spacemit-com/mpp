@@ -252,11 +252,11 @@ static void test_chn_enable(void) {
     REQUIRE_EQ(stStat.u32ChnBusyNum, 0);
     REQUIRE_EQ(stStat.u32ValidMask, AUDIO_STATS_QUEUE | AUDIO_STATS_UNDERRUN);
 
-    /* One channel per device until the mixer exists. */
-    REQUIRE_EQ(AO_EnableChn(0, 1), SYS_ERR_BUSY);
+    /* Channels share one device and are mixed. */
+    REQUIRE_EQ(AO_EnableChn(0, 1), SYS_ERR_OK);
     REQUIRE_EQ(AO_DisableChn(0, 0), SYS_ERR_OK);
     REQUIRE_EQ(AO_EnableChn(0, 1), SYS_ERR_OK);
-    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_BUSY);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
 
     /* DisableDev takes the channel down with it. */
     REQUIRE_EQ(AO_DisableDev(0), SYS_ERR_OK);
@@ -312,7 +312,8 @@ static void test_underrun(void) {
     for (i = 2 * PERIOD; i < 10 * PERIOD; i++)
         REQUIRE_EQ(played_s16(PREFILL + 3 * PERIOD + i), 0);
     REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
-    REQUIRE_EQ(stStat.u64UnderrunPeriods, 1); /* counted once per interruption */
+    /* Two periods carried the frames, the other eight were starved. */
+    REQUIRE_EQ(stStat.u64UnderrunPeriods, 8);
     REQUIRE_EQ(fake_stats()->u32Recovers, 0);
 
     /* Playback picks up again as soon as data arrives. */
@@ -321,7 +322,8 @@ static void test_underrun(void) {
     for (i = 0; i < PERIOD; i++)
         REQUIRE_EQ(played_s16(PREFILL + 13 * PERIOD + i), (int16_t)(5000 + i));
     REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
-    REQUIRE_EQ(stStat.u64UnderrunPeriods, 2);
+    /* One more starved period after the single frame played. */
+    REQUIRE_EQ(stStat.u64UnderrunPeriods, 9);
     ao_down();
 }
 
@@ -561,7 +563,9 @@ static void test_resample(void) {
     REQUIRE(played_s16(u32Prefill + 60 * 960 - 20) != 0 || played_s16(u32Prefill + 60 * 960 - 21) != 0);
     require_silence(u32Prefill + 60 * 960, fake_playback_frames());
     REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
-    REQUIRE_EQ(stStat.u64UnderrunPeriods, 1);
+    /* The converter's tail keeps the channel fed for a few periods after the
+     * last frame; the rest of the 12 are counted as starved periods. */
+    REQUIRE_EQ(stStat.u64UnderrunPeriods, 4);
     ao_down();
 
     /* A sender that delivers one frame per period, just in time, is not cut up:
@@ -782,43 +786,53 @@ static void test_stubs(void) {
     ao_up(RATE, 1, PERIOD);
     REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
 
-    REQUIRE_EQ(AO_EnumDevices(&stInfo, 1, &u32Count), SYS_ERR_INVAL);
-    REQUIRE(AO_GetEventFd(0) < 0);
-    REQUIRE_EQ(AO_GetEvent(0, &stEvent, AIO_NO_BLOCK), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_QueryControlCaps(0, &stCaps, 1, &u32Count), SYS_ERR_INVAL);
-    REQUIRE(AO_GetFd(0, 0) < 0);
-    REQUIRE_EQ(AO_SetChnParam(0, 1, &stParam), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetChnParam(0, 0, &stParam), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_PauseChn(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_ResumeChn(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_ClearChnBuf(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_DrainChn(0, 0, AIO_NO_BLOCK), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_CancelDrainChn(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_QueryDelay(0, 0, &stDelay), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_QueryPlaybackPosition(0, 0, &stPos), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_RegisterDecoder(&s32Val, &stDecoder), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_UnRegisterDecoder(0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_EnableDecChn(0, 0, &stDecAttr), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_DisableDecChn(0, 0), SYS_ERR_INVAL);
+    /* Discovery and diagnostics. */
+    REQUIRE_EQ(AO_EnumDevices(&stInfo, 1, &u32Count), SYS_ERR_FULL);
+    REQUIRE_EQ(u32Count, AO_MAX_DEV_NUM);
+    REQUIRE_EQ(AO_EnumDevices(NULL, 0, &u32Count), SYS_ERR_OK);
+    REQUIRE(AO_GetEventFd(0) >= 0);
+    REQUIRE_EQ(AO_GetEvent(0, &stEvent, AIO_NO_BLOCK), SYS_ERR_TIMEOUT);
+    REQUIRE_EQ(AO_QueryControlCaps(0, &stCaps, 1, &u32Count), SYS_ERR_FULL);
+    REQUIRE_EQ(AO_QueryControlCaps(0, NULL, 0, &u32Count), SYS_ERR_OK);
+    REQUIRE_EQ(u32Count, 6); /* master volume/mute, channel volume/mute, hw gain/mute */
+    REQUIRE(AO_GetFd(0, 0) >= 0);
+    /* Channel parameters on a disabled channel. */
+    REQUIRE_EQ(AO_SetChnParam(0, 1, &stParam), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetChnParam(0, 0, &stParam), SYS_ERR_OK);
+    /* Playback control on an enabled, empty channel. */
+    REQUIRE_EQ(AO_PauseChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_ResumeChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_ClearChnBuf(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DrainChn(0, 0, AIO_NO_BLOCK), SYS_ERR_OK);
+    REQUIRE_EQ(AO_CancelDrainChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_QueryDelay(0, 0, &stDelay), SYS_ERR_OK);
+    REQUIRE_EQ(AO_QueryPlaybackPosition(0, 0, &stPos), SYS_ERR_OK);
+    /* Decoder calls on a channel: zeroed attributes are G.711A, PACK mode. */
+    REQUIRE_EQ(AO_RegisterDecoder(&s32Val, &stDecoder), SYS_ERR_INVAL); /* zeroed table, built-in type */
+    REQUIRE_EQ(AO_UnRegisterDecoder(0), SYS_ERR_NOT_FOUND);
+    REQUIRE_EQ(AO_EnableDecChn(0, 0, &stDecAttr), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableDecChn(0, 0), SYS_ERR_OK);
     REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_FALSE), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SendEndOfStream(0, 0, MPP_TRUE), SYS_ERR_INVAL);
     REQUIRE_EQ(AO_SendStreamEx(0, 0, &stStream, AIO_NO_BLOCK, &u32Count), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetChnVolume(0, 0, 0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetChnVolume(0, 0, &stChnVol), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetChnMute(0, 0, MPP_TRUE, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetChnMute(0, 0, &stChnMute), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetVolume(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetVolume(0, &s32Val), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetAnalogGain(0, &stGain), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetAnalogGain(0, &stGain), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetMute(0, MPP_TRUE, NULL), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetMute(0, &bMute, &stFade), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetTrackMode(0, AUDIO_TRACK_NORMAL), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetTrackMode(0, &eTrack), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_SetVqeAttr(0, 1, &stVqe), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_GetVqeAttr(0, 0, &stVqe), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_EnableVqe(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_DisableVqe(0, 0), SYS_ERR_INVAL);
+    /* Software controls. */
+    REQUIRE_EQ(AO_SetChnVolume(0, 0, 0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetChnVolume(0, 0, &stChnVol), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetChnMute(0, 0, MPP_TRUE, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetChnMute(0, 0, &stChnMute), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetChnMute(0, 0, MPP_FALSE, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetVolume(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetVolume(0, &s32Val), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetAnalogGain(0, &stGain), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetAnalogGain(0, &stGain), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetMute(0, MPP_TRUE, NULL), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetMute(0, &bMute, &stFade), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetMute(0, MPP_FALSE, NULL), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetTrackMode(0, AUDIO_TRACK_NORMAL), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetTrackMode(0, &eTrack), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetVqeAttr(0, 1, &stVqe), SYS_ERR_OK);
+    REQUIRE_EQ(AO_GetVqeAttr(0, 0, &stVqe), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableVqe(0, 0), SYS_ERR_NOT_INIT); /* no VQE configured */
+    REQUIRE_EQ(AO_DisableVqe(0, 0), SYS_ERR_OK);
 
     /* None of them disturbed the channel. */
     REQUIRE_EQ(send_ramp(9, AIO_NO_BLOCK), SYS_ERR_OK);

@@ -397,6 +397,37 @@ static void test_pcm_convert(void) {
     aio_float_to_pcm(&fVal, &s32Out, 1, AUDIO_PCM_S32_LE);
     REQUIRE_EQ(s32Out, 0);
 
+    /* 8 bit and packed 24 bit: every code survives, negative full scale too. */
+    for (v = 0; v <= 255; v++) {
+        U8 u8In = (U8)v, u8Out = 0;
+
+        aio_pcm_to_float(&u8In, &fVal, 1, AUDIO_PCM_U8);
+        aio_float_to_pcm(&fVal, &u8Out, 1, AUDIO_PCM_U8);
+        REQUIRE_EQ(u8Out, u8In);
+        aio_pcm_to_float(&u8In, &fVal, 1, AUDIO_PCM_S8);
+        aio_float_to_pcm(&fVal, &u8Out, 1, AUDIO_PCM_S8);
+        REQUIRE_EQ(u8Out, u8In);
+    }
+    for (i = 0; i < sizeof(as32S24) / sizeof(as32S24[0]); i++) {
+        U8 au8In[3], au8Out[3];
+
+        au8In[0] = (U8)((U32)as32S24[i] & 0xFF);
+        au8In[1] = (U8)(((U32)as32S24[i] >> 8) & 0xFF);
+        au8In[2] = (U8)(((U32)as32S24[i] >> 16) & 0xFF);
+        aio_pcm_to_float(au8In, &fVal, 1, AUDIO_PCM_S24_3LE);
+        aio_float_to_pcm(&fVal, au8Out, 1, AUDIO_PCM_S24_3LE);
+        REQUIRE(memcmp(au8In, au8Out, 3) == 0);
+    }
+    fVal = -1.0f;
+    aio_float_to_pcm(&fVal, au8Buf, 1, AUDIO_PCM_U8);
+    REQUIRE_EQ(au8Buf[0], 0);
+    fVal = -2.0f;
+    aio_float_to_pcm(&fVal, au8Buf, 1, AUDIO_PCM_U8);
+    REQUIRE_EQ(au8Buf[0], 0);
+    fVal = nanf("");
+    aio_float_to_pcm(&fVal, au8Buf, 1, AUDIO_PCM_U8);
+    REQUIRE_EQ(au8Buf[0], 128);
+
     memset(au8Buf, 0x55, sizeof(au8Buf));
     aio_fill_silence(au8Buf, 4, AUDIO_PCM_U8);
     REQUIRE(au8Buf[0] == 0x80 && au8Buf[3] == 0x80 && au8Buf[4] == 0x55);

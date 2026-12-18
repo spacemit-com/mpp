@@ -953,35 +953,51 @@ static void test_stubs(void) {
     ai_up(RATE, 1, PERIOD);
     REQUIRE_EQ(AI_EnableChn(0, 0), SYS_ERR_OK);
 
-    REQUIRE_EQ(AI_EnumDevices(&stInfo, 1, &u32Count), SYS_ERR_INVAL);
-    REQUIRE(AI_GetEventFd(0) < 0);
-    REQUIRE_EQ(AI_GetEvent(0, &stEvent, AIO_NO_BLOCK), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_QueryControlCaps(0, &stCaps, 1, &u32Count), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SetChnParam(0, 1, &stParam), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetChnParam(0, 0, &stParam), SYS_ERR_INVAL);
-    REQUIRE(AI_GetFd(0, 0) < 0);
-    REQUIRE_EQ(AI_RegisterEncoder(&s32Val, &stEncoder), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_UnRegisterEncoder(0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_EnableEncChn(0, 0, &stEncAttr), SYS_ERR_INVAL);
+    /* Discovery and diagnostics. */
+    REQUIRE_EQ(AI_EnumDevices(&stInfo, 1, &u32Count), SYS_ERR_FULL);
+    REQUIRE_EQ(u32Count, AI_MAX_DEV_NUM);
+    REQUIRE_EQ(AI_EnumDevices(NULL, 0, &u32Count), SYS_ERR_OK);
+    REQUIRE_EQ(u32Count, AI_MAX_DEV_NUM);
+    REQUIRE(AI_GetEventFd(0) >= 0);
+    REQUIRE_EQ(AI_GetEvent(0, &stEvent, AIO_NO_BLOCK), SYS_ERR_TIMEOUT);
+    REQUIRE_EQ(AI_QueryControlCaps(0, &stCaps, 1, &u32Count), SYS_ERR_FULL);
+    REQUIRE_EQ(AI_QueryControlCaps(0, NULL, 0, &u32Count), SYS_ERR_OK);
+    REQUIRE(u32Count >= 2);
+    REQUIRE_EQ(AI_SetChnParam(0, 1, &stParam), SYS_ERR_OK);
+    REQUIRE_EQ(AI_GetChnParam(0, 0, &stParam), SYS_ERR_OK);
+    REQUIRE_EQ(stParam.u32UsrFrmDepth, 4);
+    REQUIRE(AI_GetFd(0, 0) >= 0);
+    /* Codec and AEC calls on a channel without them. */
+    REQUIRE_EQ(AI_RegisterEncoder(&s32Val, &stEncoder), SYS_ERR_INVAL); /* zeroed table, built-in type */
+    REQUIRE_EQ(AI_UnRegisterEncoder(0), SYS_ERR_NOT_FOUND);
+    REQUIRE_EQ(AI_EnableEncChn(0, 0, &stEncAttr), SYS_ERR_INVAL); /* points 0 do not match the device */
     REQUIRE_EQ(AI_DisableEncChn(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetStream(0, 0, &stStream, AIO_NO_BLOCK), SYS_ERR_INVAL);
+    REQUIRE_EQ(AI_GetStream(0, 0, &stStream, AIO_NO_BLOCK), SYS_ERR_NOT_INIT);
     REQUIRE_EQ(AI_ReleaseStream(0, 0, &stStream), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SetVolume(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetVolume(0, &s32Val), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SetAnalogGain(0, &stGain), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetAnalogGain(0, &stGain), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SetMute(0, MPP_TRUE, NULL), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetMute(0, &bMute, &stFade), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SetTrackMode(0, AUDIO_TRACK_NORMAL), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetTrackMode(0, &eTrack), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SetVqeAttr(0, 1, AI_INVALID_DEV_ID, AI_INVALID_CHN_ID, &stVqe), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_GetVqeAttr(0, 0, &stVqe), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_EnableVqe(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_DisableVqe(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_EnableAecRef(0, 1, 0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_DisableAecRef(0, 0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_SaveFile(0, 0, &stSave), SYS_ERR_INVAL);
-    REQUIRE_EQ(AI_QueryFileStatus(0, 0, &stFile), SYS_ERR_INVAL);
+    REQUIRE_EQ(AI_EnableAecRef(0, 1, 0, 0), SYS_ERR_NOT_INIT); /* no AO channel */
+    REQUIRE_EQ(AI_DisableAecRef(0, 0), SYS_ERR_OK);
+    /* Device controls. */
+    REQUIRE_EQ(AI_SetVolume(0, -6), SYS_ERR_OK);
+    REQUIRE_EQ(AI_GetVolume(0, &s32Val), SYS_ERR_OK);
+    REQUIRE_EQ(s32Val, -6);
+    REQUIRE_EQ(AI_SetVolume(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AI_SetMute(0, MPP_TRUE, NULL), SYS_ERR_OK);
+    REQUIRE_EQ(AI_GetMute(0, &bMute, &stFade), SYS_ERR_OK);
+    REQUIRE_EQ(bMute, MPP_TRUE);
+    REQUIRE_EQ(AI_SetMute(0, MPP_FALSE, NULL), SYS_ERR_OK);
+    REQUIRE_EQ(AI_SetTrackMode(0, AUDIO_TRACK_EXCHANGE), SYS_ERR_OK);
+    REQUIRE_EQ(AI_GetTrackMode(0, &eTrack), SYS_ERR_OK);
+    REQUIRE_EQ(eTrack, AUDIO_TRACK_EXCHANGE);
+    REQUIRE_EQ(AI_SetTrackMode(0, AUDIO_TRACK_NORMAL), SYS_ERR_OK);
+    /* VQE configuration applies to a disabled channel. */
+    REQUIRE_EQ(AI_SetVqeAttr(0, 1, AI_INVALID_DEV_ID, AI_INVALID_CHN_ID, &stVqe), SYS_ERR_OK);
+    REQUIRE_EQ(AI_GetVqeAttr(0, 0, &stVqe), SYS_ERR_OK);
+    REQUIRE_EQ(AI_EnableVqe(0, 0), SYS_ERR_NOT_INIT);
+    REQUIRE_EQ(AI_DisableVqe(0, 0), SYS_ERR_OK);
+    /* Stopping a save that never started is a no-op. */
+    REQUIRE_EQ(AI_SaveFile(0, 0, &stSave), SYS_ERR_OK);
+    REQUIRE_EQ(AI_QueryFileStatus(0, 0, &stFile), SYS_ERR_OK);
+    REQUIRE(stFile.bSaving == MPP_FALSE);
 
     /* None of them disturbed the channel. */
     REQUIRE(fake_capture_advance(1));

@@ -25,6 +25,7 @@
 
 #include <dirent.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -654,8 +655,439 @@ static VOID cmd_errors(void) {
     CHECK(AI_DisableDev(0) == SYS_ERR_OK, "AI dev 0 down");
 }
 
+/* ======================== Controls added after the first version ======================== */
+
+/* Send a tone frame to one channel; chn 0 has ao_send_tone(). */
+static S32 ao_send_tone_to(S32 s32Chn, U64 u64FirstSample, S32 s32MilliSec) {
+    static int16_t as16[MAX_AUDIO_FRAME_LEN / 2];
+    const U32 u32Points = ao_points(), u32Ch = g_stCfg.u32PlayCh;
+    AudioFrameS stFrame;
+    U32 i, c;
+
+    for (i = 0; i < u32Points; i++) {
+        int16_t s16 = (int16_t)lrint(32767.0 * HW_TONE_AMP *
+            sin(2.0 * HW_PI * g_stCfg.dToneHz * (double)(u64FirstSample + i) / g_stCfg.u32AoInRate));
+
+        for (c = 0; c < u32Ch; c++)
+            as16[i * u32Ch + c] = s16;
+    }
+    memset(&stFrame, 0, sizeof(stFrame));
+    stFrame.eBitWidth = AUDIO_BIT_WIDTH_16;
+    stFrame.eSoundMode = sound_mode(u32Ch);
+    stFrame.eSampleRate = (AudioSampleRate)g_stCfg.u32AoInRate;
+    stFrame.s32Channels = (S32)u32Ch;
+    stFrame.pu8Data = (U8 *)as16;
+    stFrame.u32Len = u32Points * u32Ch * 2;
+
+    return AO_SendFrame(0, s32Chn, &stFrame, s32MilliSec);
+}
+
+typedef struct _MixArg {
+    atomic_bool *pbStop;
+    U32 u32Frames;
+    S32 s32Err;
+} MixArg;
+
+static void *mix_send_thread(void *pArg) {
+    MixArg *pstArg = (MixArg *)pArg;
+    const U32 u32Points = ao_points();
+    U32 i;
+
+    for (i = 0; i < pstArg->u32Frames && !atomic_load(pstArg->pbStop); i++) {
+        if (ao_send_tone_to(1, (U64)i * u32Points, 2000) != SYS_ERR_OK) {
+            pstArg->s32Err = AO_ERR_ABORTED;
+            break;
+        }
+    }
+
+    return NULL;
+}
+
+static VOID cmd_controls(void) {
+    AoPlaybackPositionS stPos, stPos2;
+    AudioChnVolumeS stVol;
+    AudioChnMuteS stMute;
+    AudioAnalogGainS stGain;
+    AudioControlCapsS astCaps[8];
+    AudioEventS stEvent;
+    AudioSaveFileInfoS stSave;
+    AudioFileStatusS stFile;
+    AoDelayS stDelay;
+    AoChnStateS stStat;
+    CapResult stCap;
+    PlayResult stRes;
+    AiVqeConfigS stAiVqe;
+    AoVqeConfigS stAoVqe;
+    U32 u32Caps = 0, i;
+    BOOL bHwGain = MPP_FALSE;
+    S32 ret;
+
+    /* ---- playback controls ---- */
+    ret = ao_start();
+    CHECK(ret == SYS_ERR_OK, "AO up for the control checks (ret %d)", ret);
+    if (ret != SYS_ERR_OK)
+        return;
+
+    play_run(&stRes, 1);
+    CHECK(stRes.s32Err == SYS_ERR_OK && stRes.u64UnderrunsBeforeEnd == 0, "one second of tone played cleanly");
+
+    ret = AO_QueryPlaybackPosition(0, 0, &stPos);
+    CHECK(ret == SYS_ERR_OK && (stPos.u32ValidMask & AUDIO_POS_ACCEPTED) != 0 &&
+        (stPos.u32ValidMask & AUDIO_POS_PLAYED) != 0, "position reports accepted and played samples (mask 0x%x)",
+        stPos.u32ValidMask);
+    ret = AO_QueryDelay(0, 0, &stDelay);
+    CHECK(ret == SYS_ERR_OK && (stDelay.u32ValidMask & AUDIO_DELAY_TOTAL) != 0, "delay reports a total (mask 0x%x)",
+        stDelay.u32ValidMask);
+
+    CHECK(AO_SetChnVolume(0, 0, -20, 200) == SYS_ERR_OK, "channel volume to -20 dB over 200 ms");
+    CHECK(AO_GetChnVolume(0, 0, &stVol) == SYS_ERR_OK && stVol.s32TargetVolumeDb == -20 &&
+        stVol.u32RemainingFadeMs <= 200, "volume reads back (target %d dB, %u ms left)", stVol.s32TargetVolumeDb,
+        stVol.u32RemainingFadeMs);
+    CHECK(AO_SetChnMute(0, 0, MPP_TRUE, 100) == SYS_ERR_OK, "channel mute over 100 ms");
+    CHECK(AO_GetChnMute(0, 0, &stMute) == SYS_ERR_OK && stMute.bTargetMute == MPP_TRUE, "mute reads back");
+    CHECK(AO_SetChnMute(0, 0, MPP_FALSE, 100) == SYS_ERR_OK, "channel unmute");
+    CHECK(AO_SetChnVolume(0, 0, 0, 0) == SYS_ERR_OK, "channel volume back to 0 dB");
+
+    /* Pause keeps the queue but freezes the position. */
+    CHECK(AO_QueryPlaybackPosition(0, 0, &stPos) == SYS_ERR_OK, "position before the pause");
+    CHECK(AO_PauseChn(0, 0) == SYS_ERR_OK, "pause");
+    usleep(400000);
+    CHECK(AO_QueryPlaybackPosition(0, 0, &stPos2) == SYS_ERR_OK, "position while paused");
+    CHECK(stPos2.u64PlayedOutputSamples - stPos.u64PlayedOutputSamples <= g_stCfg.u32PlayPoints,
+        "the position did not advance while paused (%llu samples)",
+        (unsigned long long)(stPos2.u64PlayedOutputSamples - stPos.u64PlayedOutputSamples));
+    CHECK(AO_ResumeChn(0, 0) == SYS_ERR_OK, "resume");
+
+    /* Clear drops the queue. */
+    for (i = 0; i < 5; i++)
+        ao_send_tone_to(0, (U64)i * ao_points(), 2000);
+    CHECK(AO_ClearChnBuf(0, 0) == SYS_ERR_OK, "clear the channel buffer");
+    CHECK(AO_QueryChnStat(0, 0, &stStat) == SYS_ERR_OK && stStat.u32ChnBusyNum == 0, "the queue is empty again");
+
+    /* Drain reports completion and posts DRAIN_DONE. */
+    for (i = 0; i < 4; i++)
+        ao_send_tone_to(0, (U64)i * ao_points(), 2000);
+    ret = AO_DrainChn(0, 0, 3000);
+    CHECK(ret == SYS_ERR_OK, "drain of four frames completes (ret %d)", ret);
+    ret = AO_GetEvent(0, &stEvent, 1000);
+    CHECK(ret == SYS_ERR_OK && stEvent.eType == AUDIO_EVENT_DRAIN_DONE, "DRAIN_DONE arrives (ret %d, type %d)", ret,
+        (S32)stEvent.eType);
+
+    /* Two channels mix into one device. */
+    {
+        MixArg stArg;
+        pthread_t stThread;
+        atomic_bool bStop = MPP_FALSE;
+        U64 u64StarvedBefore = 0, u64StarvedAfter = 0;
+
+        /* The counter is cumulative for the channel epoch; the earlier steps
+         * left the channel active with nothing to play for a while. */
+        if (AO_QueryChnStat(0, 0, &stStat) == SYS_ERR_OK)
+            u64StarvedBefore = stStat.u64UnderrunPeriods;
+        stArg.pbStop = &bStop;
+        stArg.u32Frames = (U32)((U64)g_stCfg.u32Seconds * 2 * g_stCfg.u32AoInRate / ao_points());
+        stArg.s32Err = SYS_ERR_OK;
+        CHECK(AO_EnableChn(0, 1) == SYS_ERR_OK, "a second playback channel on the same device");
+        CHECK(pthread_create(&stThread, NULL, mix_send_thread, &stArg) == 0, "mix sender started");
+        play_run(&stRes, 2);
+        atomic_store(&bStop, MPP_TRUE);
+        pthread_join(stThread, NULL);
+        /*
+         * Channel 0 keeps a frame queued for the whole mix, so it may only
+         * be starved between the snapshot and its first frame, while the
+         * second device channel comes up. play_run samples its counter
+         * before it starts draining the tail, so the silent periods after
+         * the last frame are not counted here.
+         */
+        u64StarvedAfter = stRes.u64UnderrunsBeforeEnd;
+        CHECK(stRes.s32Err == SYS_ERR_OK && stArg.s32Err == SYS_ERR_OK &&
+            u64StarvedAfter - u64StarvedBefore <= HW_FRM_NUM,
+            "two channels played together (main err %d, starved %llu over the mix, mix err %d)", stRes.s32Err,
+            (unsigned long long)(u64StarvedAfter - u64StarvedBefore), stArg.s32Err);
+        CHECK(AO_DisableChn(0, 1) == SYS_ERR_OK, "second channel down");
+    }
+
+    /* VQE on playback: the high-pass is configured before the channel starts. */
+    CHECK(AO_DisableChn(0, 0) == SYS_ERR_OK, "channel down for the VQE setup");
+    memset(&stAoVqe, 0, sizeof(stAoVqe));
+    stAoVqe.u32OpenMask = AIO_VQE_MASK_HPF;
+    stAoVqe.stHpfCfg.bUsrMode = MPP_TRUE;
+    stAoVqe.stHpfCfg.eHpfFreq = AUDIO_HPF_FREQ_120;
+    CHECK(AO_SetVqeAttr(0, 0, &stAoVqe) == SYS_ERR_OK, "VQE attribute on playback");
+    CHECK(AO_EnableChn(0, 0) == SYS_ERR_OK && AO_EnableVqe(0, 0) == SYS_ERR_OK, "VQE enabled on playback");
+    play_run(&stRes, 1);
+    CHECK(stRes.s32Err == SYS_ERR_OK && stRes.u64UnderrunsBeforeEnd == 0, "one second with the high-pass ran cleanly");
+    CHECK(AO_DisableVqe(0, 0) == SYS_ERR_OK, "VQE disabled again");
+    CHECK(AO_DisableChn(0, 0) == SYS_ERR_OK, "channel down before the reset");
+    memset(&stAoVqe, 0, sizeof(stAoVqe));
+    CHECK(AO_SetVqeAttr(0, 0, &stAoVqe) == SYS_ERR_OK, "VQE attribute cleared");
+
+    /* Analog gain, when the codec has such a control. */
+    if (AO_QueryControlCaps(0, astCaps, 8, &u32Caps) == SYS_ERR_OK) {
+        for (i = 0; i < u32Caps; i++) {
+            if (astCaps[i].eControlId == AUDIO_CTRL_HW_GAIN_DB)
+                bHwGain = MPP_TRUE;
+        }
+    }
+    if (bHwGain) {
+        S32 s32Orig;
+
+        CHECK(AO_GetAnalogGain(0, &stGain) == SYS_ERR_OK, "analog gain readable (%d..%d dB)", stGain.s32MinGain,
+            stGain.s32MaxGain);
+        s32Orig = stGain.s32LeftValue;
+        stGain.s32LeftValue = stGain.s32MinGain;
+        stGain.s32RightValue = stGain.s32MinGain;
+        CHECK(AO_SetAnalogGain(0, &stGain) == SYS_ERR_OK, "analog gain set to %d dB", stGain.s32MinGain);
+        CHECK(AO_GetAnalogGain(0, &stGain) == SYS_ERR_OK && stGain.s32LeftValue == stGain.s32MinGain,
+            "analog gain reads back");
+        stGain.s32LeftValue = s32Orig;
+        stGain.s32RightValue = s32Orig;
+        AO_SetAnalogGain(0, &stGain);
+    }
+
+    CHECK(AO_DisableDev(0) == SYS_ERR_OK, "AO down");
+
+    /* ---- capture: VQE, save file, events ---- */
+    {
+        AioDevAttrS stAttr = dev_attr(g_stCfg.u32CapRate, g_stCfg.u32CapCh, g_stCfg.u32CapPoints);
+        MicAttrS stMic;
+        char szPath[96];
+
+        memset(&stMic, 0, sizeof(stMic));
+        stMic.stMicAttr.s32Dev = g_stCfg.s32CapCard;
+        stMic.stMicAttr.s32Chns = (S32)g_stCfg.u32CapCh;
+        memset(&stAiVqe, 0, sizeof(stAiVqe));
+        stAiVqe.u32OpenMask = AIO_VQE_MASK_HPF;
+        stAiVqe.stHpfCfg.bUsrMode = MPP_TRUE;
+        stAiVqe.stHpfCfg.eHpfFreq = AUDIO_HPF_FREQ_120;
+        ret = AI_SetMicAttr(0, &stMic);
+        if (ret == SYS_ERR_OK)
+            ret = AI_SetDevAttr(0, &stAttr);
+        if (ret == SYS_ERR_OK)
+            ret = AI_SetVqeAttr(0, 0, AI_INVALID_DEV_ID, AI_INVALID_CHN_ID, &stAiVqe);
+        if (ret == SYS_ERR_OK)
+            ret = AI_EnableDev(0);
+        if (ret == SYS_ERR_OK)
+            ret = AI_EnableChn(0, 0);
+        if (ret == SYS_ERR_OK)
+            ret = AI_EnableVqe(0, 0);
+        CHECK(ret == SYS_ERR_OK, "AI up with the high-pass (ret %d)", ret);
+        if (ret != SYS_ERR_OK)
+            return;
+
+        snprintf(szPath, sizeof(szPath), "/tmp/mpp_aio_controls_%d", getpid());
+        memset(&stSave, 0, sizeof(stSave));
+        stSave.bCfg = MPP_TRUE;
+        snprintf(stSave.szFilePath, sizeof(stSave.szFilePath), "/tmp");
+        snprintf(stSave.szFileName, sizeof(stSave.szFileName), "mpp_aio_controls_%d", getpid());
+        CHECK(AI_SaveFile(0, 0, &stSave) == SYS_ERR_OK, "capture saving to %s", szPath);
+        capture_run(&stCap, 2);
+        capture_report(&stCap, 2);
+        free(stCap.ps16Data);
+        CHECK(AI_QueryFileStatus(0, 0, &stFile) == SYS_ERR_OK && stFile.bSaving == MPP_TRUE, "the file is saved");
+        stSave.bCfg = MPP_FALSE;
+        CHECK(AI_SaveFile(0, 0, &stSave) == SYS_ERR_OK, "saving stopped");
+        CHECK(AI_QueryFileStatus(0, 0, &stFile) == SYS_ERR_OK && stFile.bSaving == MPP_FALSE, "saving stopped");
+        CHECK(unlink(szPath) == 0, "the saved file exists and was removed");
+
+        /* No device loss and no overrun during a healthy run. */
+        ret = AI_GetEvent(0, &stEvent, AIO_NO_BLOCK);
+        CHECK(ret == SYS_ERR_TIMEOUT || stEvent.eType == AUDIO_EVENT_XRUN, "no fatal event (ret %d, type %d)", ret,
+            ret == SYS_ERR_OK ? (S32)stEvent.eType : -1);
+        CHECK(AI_DisableVqe(0, 0) == SYS_ERR_OK && AI_DisableDev(0) == SYS_ERR_OK, "AI down");
+    }
+}
+
+/* ======================== Interfaces added after the first version ======================== */
+
+/* Consume pending frames so the pool does not overflow while the API is poked. */
+static VOID more_drain_capture(U32 u32Frames) {
+    AudioFrameS stFrame;
+    U32 i;
+
+    for (i = 0; i < u32Frames; i++) {
+        if (AI_GetFrame(0, 0, &stFrame, NULL, 2000) != SYS_ERR_OK)
+            break;
+        AI_ReleaseFrame(0, 0, &stFrame, NULL);
+    }
+}
+
+static VOID cmd_more(void) {
+    AioDeviceInfoS astDev[8];
+    AiChnParamS stAiParam, stAiGot;
+    AoChnParamS stAoParam, stAoGot;
+    AudioControlCapsS astCaps[8];
+    AudioAnalogGainS stGain;
+    AiChnStateS stAiStat;
+    AoChnStateS stStat;
+    PlayResult stRes;
+    struct pollfd stPfd;
+    AudioTrackMode eTrack;
+    U32 u32Count = 0, i;
+    BOOL bFound = MPP_FALSE, bMute = MPP_FALSE;
+    S32 ret, s32Fd, s32Vol = 0;
+
+    /*
+     * Discovery works before any device is opened: the list is the backend's
+     * candidate cards, and the configured one has to be in it.
+     */
+    memset(astDev, 0, sizeof(astDev));
+    u32Count = 0;
+    if (AO_EnumDevices(astDev, 8, &u32Count) == SYS_ERR_OK) {
+        for (i = 0; i < u32Count; i++) {
+            printf("       AO dev %d: %s\n", astDev[i].s32DevId, astDev[i].au8PcmName);
+            if (astDev[i].s32DevId == g_stCfg.s32PlayCard)
+                bFound = MPP_TRUE;
+        }
+    }
+    CHECK(u32Count > 0 && bFound, "AO_EnumDevices lists the playback card (%u device(s))", u32Count);
+    u32Count = 0;
+    bFound = MPP_FALSE;
+    if (AI_EnumDevices(astDev, 8, &u32Count) == SYS_ERR_OK) {
+        for (i = 0; i < u32Count; i++) {
+            if (astDev[i].s32DevId == g_stCfg.s32CapCard)
+                bFound = MPP_TRUE;
+        }
+    }
+    CHECK(u32Count > 0 && bFound, "AI_EnumDevices lists the capture card (%u device(s))", u32Count);
+
+    /* ---- playback: queue depth, fd, device mute, track mode, end of stream ---- */
+    ret = ao_start();
+    CHECK(ret == SYS_ERR_OK, "AO up (ret %d)", ret);
+    if (ret != SYS_ERR_OK)
+        return;
+
+    CHECK(AO_DisableChn(0, 0) == SYS_ERR_OK, "channel down for the queue depth");
+    memset(&stAoParam, 0, sizeof(stAoParam));
+    stAoParam.u32QueueFrames = 6;
+    CHECK(AO_SetChnParam(0, 0, &stAoParam) == SYS_ERR_OK, "queue depth set to 6 frames");
+    CHECK(AO_GetChnParam(0, 0, &stAoGot) == SYS_ERR_OK && stAoGot.u32QueueFrames == 6,
+        "queue depth reads back (%u)", stAoGot.u32QueueFrames);
+    CHECK(AO_EnableChn(0, 0) == SYS_ERR_OK, "channel up again");
+    CHECK(AO_QueryChnStat(0, 0, &stStat) == SYS_ERR_OK && stStat.u32ChnTotalNum == 6,
+        "the send queue holds 6 frames (%u)", stStat.u32ChnTotalNum);
+
+    /* Readable while the send queue has room, quiet once it is full. */
+    s32Fd = AO_GetFd(0, 0);
+    stPfd.fd = s32Fd;
+    stPfd.events = POLLIN;
+    stPfd.revents = 0;
+    CHECK(s32Fd >= 0 && poll(&stPfd, 1, 0) == 1 && (stPfd.revents & POLLIN) != 0,
+        "AO_GetFd is readable on an empty queue (%d)", s32Fd);
+    CHECK(AO_PauseChn(0, 0) == SYS_ERR_OK, "pause to fill the queue");
+    for (i = 0; i < 6; i++)
+        ao_send_tone_to(0, (U64)i * ao_points(), 1000);
+    CHECK(poll(&stPfd, 1, 0) == 0, "AO_GetFd is quiet on a full queue");
+    CHECK(AO_ResumeChn(0, 0) == SYS_ERR_OK, "resume");
+    CHECK(poll(&stPfd, 1, 1000) == 1 && (stPfd.revents & POLLIN) != 0,
+        "AO_GetFd wakes when the device takes a frame");
+    CHECK(AO_ClearChnBuf(0, 0) == SYS_ERR_OK, "clear before the next step");
+
+    CHECK(AO_SetMute(0, MPP_TRUE, NULL) == SYS_ERR_OK, "device mute");
+    CHECK(AO_GetMute(0, &bMute, NULL) == SYS_ERR_OK && bMute, "mute reads back");
+    play_run(&stRes, 1);
+    CHECK(stRes.s32Err == SYS_ERR_OK, "one second of silence played (error %d)", stRes.s32Err);
+    CHECK(AO_SetMute(0, MPP_FALSE, NULL) == SYS_ERR_OK, "device unmute");
+
+    CHECK(AO_SetTrackMode(0, AUDIO_TRACK_EXCHANGE) == SYS_ERR_OK, "track mode to exchange");
+    CHECK(AO_GetTrackMode(0, &eTrack) == SYS_ERR_OK && eTrack == AUDIO_TRACK_EXCHANGE,
+        "track mode reads back (%d)", (S32)eTrack);
+    play_run(&stRes, 1);
+    CHECK(stRes.s32Err == SYS_ERR_OK, "one second with the channels exchanged played (error %d)", stRes.s32Err);
+    CHECK(AO_SetTrackMode(0, AUDIO_TRACK_NORMAL) == SYS_ERR_OK, "track mode back to normal");
+
+    for (i = 0; i < 2; i++)
+        ao_send_tone_to(0, (U64)i * ao_points(), 2000);
+    CHECK(AO_SendEndOfStream(0, 0, MPP_FALSE) == SYS_ERR_OK, "end of stream");
+    ret = ao_send_tone_to(0, 2 * ao_points(), 2000);
+    CHECK(ret == SYS_ERR_BUSY, "a send after end of stream is refused (%d)", ret);
+    ret = AO_DrainChn(0, 0, 3000);
+    CHECK(ret == SYS_ERR_OK, "the stream drains after end of stream (%d)", ret);
+    ret = ao_send_tone_to(0, 0, 2000);
+    CHECK(ret == SYS_ERR_OK, "a new stream starts after end of stream (%d)", ret);
+
+    for (i = 0; i < 4; i++)
+        ao_send_tone_to(0, (U64)(i + 1) * ao_points(), 2000);
+    ret = AO_DrainChn(0, 0, AIO_NO_BLOCK);
+    CHECK(ret == SYS_ERR_TIMEOUT || ret == SYS_ERR_OK, "a non-blocking drain starts (%d)", ret);
+    CHECK(AO_CancelDrainChn(0, 0) == SYS_ERR_OK, "drain canceled");
+    CHECK(AO_QueryChnStat(0, 0, &stStat) == SYS_ERR_OK && stStat.u32ChnBusyNum > 0,
+        "the queue is kept after the cancel (%u)", stStat.u32ChnBusyNum);
+    CHECK(AO_ClearChnBuf(0, 0) == SYS_ERR_OK, "the queue is cleared");
+    CHECK(AO_DisableChn(0, 0) == SYS_ERR_OK && AO_DisableDev(0) == SYS_ERR_OK, "AO down");
+
+    /* ---- capture: fd, volume, mute, track mode, analog gain, channel parameters ---- */
+    ret = ai_start();
+    CHECK(ret == SYS_ERR_OK, "AI up (ret %d)", ret);
+    if (ret != SYS_ERR_OK)
+        return;
+    more_drain_capture(10);
+
+    s32Fd = AI_GetFd(0, 0);
+    stPfd.fd = s32Fd;
+    stPfd.events = POLLIN;
+    stPfd.revents = 0;
+    CHECK(s32Fd >= 0 && poll(&stPfd, 1, 300) == 1 && (stPfd.revents & POLLIN) != 0,
+        "AI_GetFd becomes readable (%d)", s32Fd);
+
+    CHECK(AI_SetVolume(0, -6) == SYS_ERR_OK, "capture volume to -6 dB");
+    CHECK(AI_GetVolume(0, &s32Vol) == SYS_ERR_OK && s32Vol == -6, "capture volume reads back (%d dB)", s32Vol);
+    CHECK(AI_SetVolume(0, 0) == SYS_ERR_OK, "capture volume back to 0 dB");
+
+    CHECK(AI_SetMute(0, MPP_TRUE, NULL) == SYS_ERR_OK, "capture mute");
+    CHECK(AI_GetMute(0, &bMute, NULL) == SYS_ERR_OK && bMute, "capture mute reads back");
+    CHECK(AI_SetMute(0, MPP_FALSE, NULL) == SYS_ERR_OK, "capture unmute");
+
+    CHECK(AI_SetTrackMode(0, AUDIO_TRACK_EXCHANGE) == SYS_ERR_OK, "capture track mode to exchange");
+    CHECK(AI_GetTrackMode(0, &eTrack) == SYS_ERR_OK && eTrack == AUDIO_TRACK_EXCHANGE,
+        "capture track mode reads back (%d)", (S32)eTrack);
+    CHECK(AI_SetTrackMode(0, AUDIO_TRACK_NORMAL) == SYS_ERR_OK, "capture track mode back to normal");
+    more_drain_capture(2);
+
+    u32Count = 0;
+    if (AI_QueryControlCaps(0, astCaps, 8, &u32Count) == SYS_ERR_OK) {
+        bFound = MPP_FALSE;
+        for (i = 0; i < u32Count; i++)
+            if (astCaps[i].eControlId == AUDIO_CTRL_HW_GAIN_DB)
+                bFound = MPP_TRUE;
+        if (bFound) {
+            s32Vol = 0;
+            CHECK(AI_GetAnalogGain(0, &stGain) == SYS_ERR_OK, "capture analog gain readable (%d..%d dB)",
+                stGain.s32MinGain, stGain.s32MaxGain);
+            s32Vol = stGain.s32LeftValue;
+            stGain.s32LeftValue = stGain.s32MinGain;
+            stGain.s32RightValue = stGain.s32MinGain;
+            CHECK(AI_SetAnalogGain(0, &stGain) == SYS_ERR_OK, "capture analog gain set to %d dB",
+                stGain.s32MinGain);
+            stGain.s32LeftValue = s32Vol;
+            stGain.s32RightValue = s32Vol;
+            AI_SetAnalogGain(0, &stGain);
+        } else {
+            printf("       no hardware gain control on capture: analog gain skipped\n");
+        }
+    }
+
+    CHECK(AI_DisableChn(0, 0) == SYS_ERR_OK, "capture channel down for the parameters");
+    memset(&stAiParam, 0, sizeof(stAiParam));
+    stAiParam.u32UsrFrmDepth = 6;
+    stAiParam.u32QueueFrames = 4;
+    stAiParam.eDropPolicy = AUDIO_DROP_NEWEST;
+    CHECK(AI_SetChnParam(0, 0, &stAiParam) == SYS_ERR_OK, "capture depth 6, queue 4, drop newest");
+    CHECK(AI_GetChnParam(0, 0, &stAiGot) == SYS_ERR_OK && stAiGot.u32UsrFrmDepth == 6 &&
+        stAiGot.u32QueueFrames == 4 && stAiGot.eDropPolicy == AUDIO_DROP_NEWEST,
+        "capture parameters read back (%u held, %u queued, policy %d)", stAiGot.u32UsrFrmDepth,
+        stAiGot.u32QueueFrames, (S32)stAiGot.eDropPolicy);
+    CHECK(AI_EnableChn(0, 0) == SYS_ERR_OK, "capture channel up again");
+    CHECK(AI_QueryChnStat(0, 0, &stAiStat) == SYS_ERR_OK && stAiStat.u32ChnTotalNum >= 4,
+        "the pool has slots for the queue (%u)", stAiStat.u32ChnTotalNum);
+    more_drain_capture(4);
+
+    CHECK(AI_DisableChn(0, 0) == SYS_ERR_OK && AI_DisableDev(0) == SYS_ERR_OK, "AI down");
+}
+
 static VOID usage(void) {
-    printf("usage: test_aio_hw <capture|play|duplex|cycle|errors> [-C card] [-P card] [-r Hz] [-R Hz] [-n ch] [-m ch]\n"
+    printf("usage: test_aio_hw <capture|play|duplex|cycle|errors|controls|more> [-C card] [-P card]\n"
+        "                    [-r Hz] [-R Hz] [-n ch] [-m ch]\n"
         "                   [-p points] [-q points] [-o Hz] [-i Hz] [-d sec] [-t Hz] [-w file.wav] [-N cycles] [-e]\n");
 }
 
@@ -716,6 +1148,10 @@ int main(int argc, char **argv) {
         cmd_duplex();
     } else if (strcmp(pszCmd, "cycle") == 0) {
         cmd_cycle();
+    } else if (strcmp(pszCmd, "controls") == 0) {
+        cmd_controls();
+    } else if (strcmp(pszCmd, "more") == 0) {
+        cmd_more();
     } else if (strcmp(pszCmd, "errors") == 0) {
         cmd_errors();
     } else {
