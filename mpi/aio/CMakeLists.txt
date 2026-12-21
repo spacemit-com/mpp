@@ -11,6 +11,8 @@ set(AIO_SRCS
     ao_stub.c
     aio_backend.c
     aio_common.c
+    aio_dsp.c
+    aio_event.c
     aio_resample.c
 )
 
@@ -31,5 +33,5 @@ install(FILES
     "${CMAKE_SOURCE_DIR}/include/aio/ao_api.h"
     "${CMAKE_SOURCE_DIR}/include/aio/ao_type.h"
     "${CMAKE_SOURCE_DIR}/include/aio/aio_type.h"
-    DESTINATION include/aio
+    DESTINATION "${MPP_INSTALL_INCLUDEDIR}/aio"
 )
