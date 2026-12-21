@@ -169,6 +169,59 @@ VOID aio_eq_process(AioEq *pstEq, float *pfBuf, U32 u32Frames);
 
 /* ---- Whole VQE chain of one channel ---- */
 
+/* ---- Echo canceller (AEC) ---- */
+
+#define AIO_AEC_MAX_PARTS 8
+
+/*
+ * Partitioned block frequency-domain adaptive filter (PBFDAF). One block of
+ * u32Block samples is transformed with a u32Fft-point FFT (twice the block);
+ * the filter has u32Parts partitions of u32Block taps each, so the echo tail
+ * it models is u32Parts * u32Block samples (64 ms or more at every rate).
+ */
+typedef struct _AioAec {
+    U32 u32Rate;
+    U32 u32Block;
+    U32 u32Fft;
+    U32 u32Parts;
+    BOOL bReady;
+    float *pfTwRe;
+    float *pfTwIm;
+    U32 *pu32Bitrev;
+    float *pfWre;    /* filter weights, u32Parts spectra */
+    float *pfWim;
+    float *pfXre;    /* spectra of the last u32Parts reference blocks */
+    float *pfXim;
+    U32 u32XCur;
+    float *pfPwr;    /* smoothed reference power per bin */
+    float *pfRefPrev;
+    float *pfMicFifo;
+    float *pfRefFifo;
+    U32 u32InLen;
+    float *pfOutFifo;
+    U32 u32OutLen;
+    U32 u32OutHead;
+    U64 u64OutTotal;
+    U64 u64Produced;
+    float *pfTmpRe;
+    float *pfTmpIm;
+    float *pfYre;
+    float *pfYim;
+    float *pfEre;
+    float *pfEim;
+} AioAec;
+
+S32 aio_aec_init(AioAec *pstAec, U32 u32Rate);
+VOID aio_aec_destroy(AioAec *pstAec);
+VOID aio_aec_reset(AioAec *pstAec);
+/*
+ * Process u32Frames samples of ONE channel in place (stride 1). pfRef is the
+ * far-end reference for the same span, or NULL when there is none (the signal
+ * passes through; the filter is fed zeros). The output lags the input by one
+ * block, u32Block samples; the first u32Block outputs are silence.
+ */
+VOID aio_aec_process(AioAec *pstAec, float *pfBuf, const float *pfRef, U32 u32Frames);
+
 typedef struct _AioVqe {
     BOOL bEnabled;
     U32 u32Mask;
@@ -177,6 +230,8 @@ typedef struct _AioVqe {
     BOOL bHpf;
     AioAnr stAnr;
     BOOL bAnr;
+    AioAec stAec;
+    BOOL bAec;
     AioAgc stAgc;
     BOOL bAgc;
     AioEq stEq;
@@ -191,6 +246,8 @@ S32 aio_vqe_init_ao(AioVqe *pstVqe, U32 u32Rate, U32 u32Mask, const AoVqeConfigS
 VOID aio_vqe_destroy(AioVqe *pstVqe);
 VOID aio_vqe_reset(AioVqe *pstVqe);
 VOID aio_vqe_process(AioVqe *pstVqe, float *pfBuf, U32 u32Frames);
+/* Same, with the far-end reference for the AEC stage (NULL: none). */
+VOID aio_vqe_process_ref(AioVqe *pstVqe, float *pfBuf, U32 u32Frames, const float *pfRef);
 BOOL aio_vqe_mask_supported(U32 u32Mask, BOOL bCapture);
 
 #endif /* AIO_DSP_H */

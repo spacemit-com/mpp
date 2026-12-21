@@ -46,6 +46,9 @@ S32 aio_backend_acquire(const AioAlOps **ppstOps);
 VOID aio_backend_release(VOID);
 S32 aio_backend_err_to_sys(S32 s32AlErr);
 
+/* AO side: is the AO channel enabled? Used by AI to validate the AEC reference. */
+BOOL aio_ao_chn_enabled(S32 s32AoDev, S32 s32AoChn);
+
 /* ======================== Time ======================== */
 
 U64 aio_mono_ns(VOID);

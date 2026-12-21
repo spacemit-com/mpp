@@ -807,11 +807,11 @@ static void test_stubs(void) {
     REQUIRE_EQ(AO_CancelDrainChn(0, 0), SYS_ERR_OK);
     REQUIRE_EQ(AO_QueryDelay(0, 0, &stDelay), SYS_ERR_OK);
     REQUIRE_EQ(AO_QueryPlaybackPosition(0, 0, &stPos), SYS_ERR_OK);
-    /* The decoder attachment stays unimplemented. */
-    REQUIRE_EQ(AO_RegisterDecoder(&s32Val, &stDecoder), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_UnRegisterDecoder(0), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_EnableDecChn(0, 0, &stDecAttr), SYS_ERR_INVAL);
-    REQUIRE_EQ(AO_DisableDecChn(0, 0), SYS_ERR_INVAL);
+    /* Decoder calls on a channel: zeroed attributes are G.711A, PACK mode. */
+    REQUIRE_EQ(AO_RegisterDecoder(&s32Val, &stDecoder), SYS_ERR_INVAL); /* zeroed table, built-in type */
+    REQUIRE_EQ(AO_UnRegisterDecoder(0), SYS_ERR_NOT_FOUND);
+    REQUIRE_EQ(AO_EnableDecChn(0, 0, &stDecAttr), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableDecChn(0, 0), SYS_ERR_OK);
     REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_FALSE), SYS_ERR_INVAL);
     REQUIRE_EQ(AO_SendStreamEx(0, 0, &stStream, AIO_NO_BLOCK, &u32Count), SYS_ERR_INVAL);
     /* Software controls. */
