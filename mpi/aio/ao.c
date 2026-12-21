@@ -170,6 +170,13 @@ typedef struct _AoChnCtx {
     U64 u64DecPtsNs;
     BOOL bDecPtsSet;
     BOOL bDecResetPending;
+    /* Whole-packet bookkeeping for PACK mode: the queue depth and the PTS
+     * state as they were when the pending packet was accepted, so a packet
+     * that only turns out to be invalid while decoding can be rolled back
+     * completely, even across send calls. */
+    U32 u32DecPackBase;
+    BOOL bDecPackActive;
+    BOOL bDecPackPts;
 } AoChnCtx;
 
 typedef struct _AoDevCtx {
@@ -336,11 +343,33 @@ static VOID ao_chn_sync_space_fd(AoChnCtx *pstChn) {
     pstChn->bSpaceSignaled = bSpace;
 }
 
+static VOID ao_dec_pump_locked(AoChnCtx *pstChn);
+
+/* Undo every queue frame that a rejected PACK packet produced. */
+static VOID ao_dec_pack_rollback(AoChnCtx *pstChn) {
+    if (!pstChn->bDecPackActive)
+        return;
+    while (pstChn->u32QueueCnt > pstChn->u32DecPackBase) {
+        pstChn->u32QueueCnt--;
+        if (pstChn->u64Accepted >= pstChn->u32InFrames)
+            pstChn->u64Accepted -= pstChn->u32InFrames;
+    }
+    if (!pstChn->bDecPackPts) {
+        pstChn->bPtsSet = MPP_FALSE;
+        pstChn->u64FirstPtsNs = 0;
+    }
+    pstChn->bDecPackActive = MPP_FALSE;
+    ao_chn_sync_space_fd(pstChn);
+}
+
 static VOID ao_chn_pop(AoChnCtx *pstChn) {
     pstChn->u32QueueHead = (pstChn->u32QueueHead + 1) % pstChn->u32QueueCap;
     pstChn->u32QueueCnt--;
     pthread_cond_broadcast(&pstChn->stCond);
     ao_chn_sync_space_fd(pstChn);
+    /* A slot just opened: drain any pending decoded bytes into the queue
+     * immediately so non-blocking senders do not stall. */
+    ao_dec_pump_locked(pstChn);
 }
 
 
@@ -496,8 +525,12 @@ static S32 ao_dec_decode_some(AoChnCtx *pstChn, BOOL *pbProgress, BOOL *pbBlocke
             *pbProgress = MPP_TRUE;
             continue;
         }
-        if (pstChn->u32DecLen == 0)
+        if (pstChn->u32DecLen == 0) {
+            if (pstChn->u32DecTmpPos >= pstChn->u32DecTmpLen &&
+                pstChn->u32StageLen < pstChn->u32FrameBytes)
+                pstChn->bDecPackActive = MPP_FALSE;
             return SYS_ERR_OK;
+        }
         if (pstChn->bDecPlugin) {
             U8 *pu8In = pstChn->pu8DecBuf;
             S32 s32Left = (S32)pstChn->u32DecLen;
@@ -612,6 +645,32 @@ static S32 ao_dec_decode_some(AoChnCtx *pstChn, BOOL *pbProgress, BOOL *pbBlocke
 static VOID ao_chn_feed(AoChnCtx *pstChn, const float *pfIn, U32 u32Frames) {
     pstChn->u32FifoLen += aio_resampler_process(pstChn->pstRs, pfIn, u32Frames,
         pstChn->pfFifo + (size_t)pstChn->u32FifoLen * pstChn->u32Channels, pstChn->u32FifoCap - pstChn->u32FifoLen);
+}
+
+/*
+ * Drain coded bytes waiting in the decoder buffers into the send queue
+ * whenever the queue has room, so non-blocking senders can keep flowing
+ * without a drain or end-of-stream trigger.
+ * Called with the channel locked.
+ */
+static VOID ao_dec_pump_locked(AoChnCtx *pstChn) {
+    BOOL bProgress = MPP_FALSE, bBlocked = MPP_FALSE;
+
+    if (!pstChn->bDecEnabled || pstChn->bDraining || pstChn->bInputEnded)
+        return;
+    if (pstChn->u32DecLen == 0 && pstChn->u32DecTmpPos >= pstChn->u32DecTmpLen &&
+        pstChn->u32StageLen < pstChn->u32FrameBytes)
+        return;
+    if (ao_dec_decode_some(pstChn, &bProgress, &bBlocked) != SYS_ERR_OK) {
+        ao_dec_pack_rollback(pstChn);
+        pstChn->u32DecLen = 0;
+        pstChn->u32StageLen = 0;
+        pstChn->u32DecTmpLen = 0;
+        pstChn->u32DecTmpPos = 0;
+        ao_dec_reset_codec(pstChn);
+    }
+    if (bProgress)
+        pthread_cond_broadcast(&pstChn->stCond);
 }
 
 static BOOL ao_vqe_active(const AoChnCtx *pstChn) {
@@ -912,6 +971,7 @@ static VOID ao_dev_check_drain(AoDevCtx *pstDev) {
             S32 s32Dec = ao_dec_decode_some(pstChn, &bProg, &bBlk);
 
             if (s32Dec != SYS_ERR_OK) {
+                ao_dec_pack_rollback(pstChn);
                 pstChn->u32DecLen = 0;
                 pstChn->u32StageLen = 0;
                 pstChn->u32DecTmpLen = 0;
@@ -946,6 +1006,7 @@ static VOID ao_dev_check_drain(AoDevCtx *pstDev) {
                     pstChn->u32DecTmpPos = 0;
                     pstChn->u64DecPtsNs = 0;
                     pstChn->bDecPtsSet = MPP_FALSE;
+                    pstChn->bDecPackActive = MPP_FALSE;
                     if (pstChn->bDecResetPending) {
                         ao_dec_reset_codec(pstChn);
                         pstChn->bDecResetPending = MPP_FALSE;
@@ -1096,6 +1157,16 @@ static VOID *ao_playback_thread(VOID *pArg) {
                         pstChn->bDataSeen = MPP_TRUE;
                     }
                     if (aio_ref_has_readers(s32DevId, c)) {
+                        /* Apply the same device track mode and gain that will
+                         * be applied to pfMix so the reference matches the
+                         * signal that actually reaches the speaker. */
+                        aio_track_apply(eTrack, pstChn->pfChn, u32Period, u32Ch);
+                        if (fGain != 1.0f) {
+                            U32 r;
+
+                            for (r = 0; r < u32Period * u32Ch; r++)
+                                pstChn->pfChn[r] *= fGain;
+                        }
                         aio_float_to_pcm(pstChn->pfChn, pstDev->pu8RefTmp, u32Period * u32Ch, pstDev->eFormat);
                         aio_ref_publish(s32DevId, c, pstDev->pu8RefTmp, u64PtsNs);
                     }
@@ -2811,15 +2882,14 @@ S32 AO_SendStreamEx(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, S
         pthread_mutex_unlock(&pstChn->stLock);
         return SYS_ERR_OK;
     }
-    if (!pstChn->bDecPtsSet) {
-        pstChn->u64DecPtsNs = pstStream->u64PTS * AIO_NS_PER_MS;
-        pstChn->bDecPtsSet = MPP_TRUE;
-    }
+    /* Record the candidate PTS but do not commit it yet; it is committed
+     * only when the first byte is successfully accepted (see below). */
+    U64 u64CandidatePtsNs = pstStream->u64PTS * AIO_NS_PER_MS;
+    BOOL bWasPtsSet = pstChn->bDecPtsSet;
+    U64 u64WasPtsNs = pstChn->u64DecPtsNs;
     pstChn->u32DecWaiters++;
     for (;;) {
         BOOL bProgress = MPP_FALSE, bBlocked = MPP_FALSE;
-        U32 u32QueueBefore = pstChn->u32QueueCnt;
-        BOOL bPtsSetBefore = pstChn->bPtsSet;
 
         if (!pstChn->bEnabled || pstChn->bLost) {
             ret = AO_ERR_ABORTED;
@@ -2836,19 +2906,10 @@ S32 AO_SendStreamEx(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, S
         ret = ao_dec_decode_some(pstChn, &bProgress, &bBlocked);
         if (ret != SYS_ERR_OK) {
             if (ret == AO_ERR_DECODER) {
-                /* PACK: frames decoded from the rejected packet must not play. */
-                if (pstChn->eDecMode == AO_DEC_MODE_PACK) {
-                    while (pstChn->u32QueueCnt > u32QueueBefore) {
-                        pstChn->u32QueueCnt--;
-                        if (pstChn->u64Accepted >= pstChn->u32InFrames)
-                            pstChn->u64Accepted -= pstChn->u32InFrames;
-                    }
-                    if (!bPtsSetBefore) {
-                        pstChn->bPtsSet = MPP_FALSE;
-                        pstChn->u64FirstPtsNs = 0;
-                    }
-                    ao_chn_sync_space_fd(pstChn);
-                }
+                /* PACK: frames decoded from the rejected packet must not
+                 * play, including those queued across earlier send calls. */
+                if (pstChn->eDecMode == AO_DEC_MODE_PACK)
+                    ao_dec_pack_rollback(pstChn);
                 /* The bytes are consumed: do not leave them in the buffer for
                  * the next stream, and start the decoder from scratch. */
                 pstChn->u32DecLen = 0;
@@ -2856,6 +2917,12 @@ S32 AO_SendStreamEx(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, S
                 pstChn->u32DecTmpLen = 0;
                 pstChn->u32DecTmpPos = 0;
                 ao_dec_reset_codec(pstChn);
+            }
+            /* If we never accepted any data in this call, roll back the
+             * PTS so a rejected packet does not anchor the clock. */
+            if (u32Consumed == 0 && !bWasPtsSet) {
+                pstChn->bDecPtsSet = MPP_FALSE;
+                pstChn->u64DecPtsNs = u64WasPtsNs;
             }
             break;
         }
@@ -2873,6 +2940,15 @@ S32 AO_SendStreamEx(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, S
                     pstChn->u32DecLen = u32Rem;
                     u32Consumed = u32Len;
                     bProgress = MPP_TRUE;
+                    /* Commit the PTS now that input was accepted. */
+                    if (!pstChn->bDecPtsSet) {
+                        pstChn->u64DecPtsNs = u64CandidatePtsNs;
+                        pstChn->bDecPtsSet = MPP_TRUE;
+                    }
+                    /* Start whole-packet bookkeeping for this packet. */
+                    pstChn->u32DecPackBase = pstChn->u32QueueCnt;
+                    pstChn->bDecPackPts = pstChn->bPtsSet;
+                    pstChn->bDecPackActive = MPP_TRUE;
                 }
             } else {
                 U32 u32Take = u32Rem < u32Space ? u32Rem : u32Space;
@@ -2882,6 +2958,11 @@ S32 AO_SendStreamEx(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, S
                     pstChn->u32DecLen += u32Take;
                     u32Consumed += u32Take;
                     bProgress = MPP_TRUE;
+                    /* Commit the PTS on the first byte accepted. */
+                    if (!pstChn->bDecPtsSet) {
+                        pstChn->u64DecPtsNs = u64CandidatePtsNs;
+                        pstChn->bDecPtsSet = MPP_TRUE;
+                    }
                 }
             }
         }
@@ -2953,6 +3034,8 @@ S32 AO_SendStream(AO_DEV AoDev, AO_CHN AoChn, const AudioStreamS *pstStream, BOO
                 pstChn->u32DecBufCap);
             return SYS_ERR_INVAL;
         }
+        /* Try to free decoder buffer space before giving up. */
+        ao_dec_pump_locked(pstChn);
         if ((pstChn->eDecMode == AO_DEC_MODE_PACK && pstChn->u32DecLen != 0) ||
             (pstChn->eDecMode == AO_DEC_MODE_STREAM && pstChn->u32DecBufCap - pstChn->u32DecLen < u32Len)) {
             pthread_mutex_unlock(&pstChn->stLock);

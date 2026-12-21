@@ -111,9 +111,17 @@ typedef struct _AiStreamSlot {
     U32 u32Len;
 } AiStreamSlot;
 
+/* The stream slot id carries the pool generation in its high bits, so a
+ * stale descriptor cannot match a new pool that happens to reuse the memory
+ * of a retired one. */
+#define AI_STREAM_SLOT(id) ((U32)((id) & 0xFFFFu))
+#define AI_STREAM_GEN(id) ((U32)((id) >> 16))
+#define AI_STREAM_ID(gen, slot) ((((U32)(gen)) << 16) | ((U32)(slot)))
+
 typedef struct _AiStreamPool {
     struct _AiStreamPool *pstNext;
     U64 u64Epoch;
+    U32 u32Gen;
     U32 u32SlotCnt;
     U32 u32SlotBytes;
     U32 u32HeldCnt;
@@ -208,6 +216,7 @@ typedef struct _AiChnCtx {
     AiStreamPool *pstStreamPool;
     AiStreamPool *pstStreamOrphans;
     U32 u32StreamSeq;
+    U32 u32StreamPoolGen;
     U32 u32StreamUsrDepth;
     U64 u64EncLogNs;
     U32 u32EncLogSkip;
@@ -517,7 +526,8 @@ static VOID ai_enc_plugin_release(S32 s32Handle) {
     pthread_mutex_unlock(&g_stAiEncLock);
 }
 
-static AiStreamPool *ai_stream_pool_create(U32 u32SlotCnt, U32 u32QueueCap, U32 u32SlotBytes, U64 u64Epoch) {
+static AiStreamPool *ai_stream_pool_create(U32 u32SlotCnt, U32 u32QueueCap, U32 u32SlotBytes, U64 u64Epoch,
+    U32 u32Gen) {
     size_t szSlots = (size_t)u32SlotCnt * sizeof(AiStreamSlot);
     size_t szQueue = (size_t)u32QueueCap * sizeof(U32);
     AiStreamPool *pstPool = (AiStreamPool *)calloc(1, sizeof(AiStreamPool) + szSlots + szQueue +
@@ -526,6 +536,7 @@ static AiStreamPool *ai_stream_pool_create(U32 u32SlotCnt, U32 u32QueueCap, U32 
     if (pstPool == NULL)
         return NULL;
     pstPool->u64Epoch = u64Epoch;
+    pstPool->u32Gen = u32Gen;
     pstPool->u32SlotCnt = u32SlotCnt;
     pstPool->u32SlotBytes = u32SlotBytes;
     pstPool->u32QueueCap = u32QueueCap;
@@ -555,11 +566,16 @@ static VOID ai_enc_release_locked(AiChnCtx *pstChn) {
     if (pstChn->pstStreamPool != NULL) {
         AiStreamPool *pstPool = pstChn->pstStreamPool;
 
-        /* Retired pools stay allocated until the channel is reset, so their
-         * addresses cannot be reused while stale frames are still around. */
-        pstPool->pstNext = pstChn->pstStreamOrphans;
-        pstChn->pstStreamOrphans = pstPool;
         pstChn->pstStreamPool = NULL;
+        if (pstPool->u32HeldCnt == 0) {
+            /* Nothing is on loan from this pool anymore: release it now. */
+            free(pstPool);
+        } else {
+            /* Held frames keep pointers into the pool: free it when the last
+             * one comes back in AI_ReleaseStream. */
+            pstPool->pstNext = pstChn->pstStreamOrphans;
+            pstChn->pstStreamOrphans = pstPool;
+        }
     }
     pthread_cond_broadcast(&pstChn->stCond);
 }
@@ -2244,7 +2260,8 @@ S32 AI_EnableEncChn(AI_DEV AiDev, AI_CHN AiChn, const AiEncChnAttrS *pstEncAttr)
         AI_LOG_ERR("chn %d: stream buffer of %u bytes gives %u frames (1..64)", AiChn, u32BufSize, u32QueueCap);
         AI_CTL_LEAVE(SYS_ERR_INVAL);
     }
-    pstPool = ai_stream_pool_create(u32QueueCap + pstChn->u32UsrDepth, u32QueueCap, u32MaxFrm, pstChn->u64Epoch);
+    pstPool = ai_stream_pool_create(u32QueueCap + pstChn->u32UsrDepth, u32QueueCap, u32MaxFrm, pstChn->u64Epoch,
+        pstChn->u32StreamPoolGen++);
     pu8EncOut = (U8 *)calloc(1, u32MaxFrm);
     pu8EncPcm = (U8 *)calloc(1, pstChn->u32OutFrames * pstChn->u32OutChannels * aio_format_bytes(pstChn->eFormat));
     if (pstPool == NULL || pu8EncOut == NULL || pu8EncPcm == NULL) {
@@ -2358,7 +2375,7 @@ S32 AI_GetStream(AI_DEV AiDev, AI_CHN AiChn, AudioStreamS *pstStream, S32 s32Mil
             pstStream->u32Len = pstSlot->u32Len;
             pstStream->u64PTS = aio_ns_to_pts(pstSlot->u64PtsNs);
             pstStream->u32Seq = pstSlot->u32Seq;
-            pstStream->u32SlotId = u32Slot;
+            pstStream->u32SlotId = AI_STREAM_ID(pstPool->u32Gen, u32Slot);
             ret = SYS_ERR_OK;
             break;
         }
@@ -2390,6 +2407,8 @@ S32 AI_GetStream(AI_DEV AiDev, AI_CHN AiChn, AudioStreamS *pstStream, S32 s32Mil
 S32 AI_ReleaseStream(AI_DEV AiDev, AI_CHN AiChn, const AudioStreamS *pstStream) {
     AiStreamPool *pstPool = NULL, **ppstLink = NULL;
     AiChnCtx *pstChn;
+    U32 u32SlotId = AI_STREAM_SLOT(pstStream->u32SlotId);
+    U32 u32Gen = AI_STREAM_GEN(pstStream->u32SlotId);
 
     AI_CHECK_INIT();
     AI_CHECK_DEV(AiDev);
@@ -2399,19 +2418,19 @@ S32 AI_ReleaseStream(AI_DEV AiDev, AI_CHN AiChn, const AudioStreamS *pstStream) 
     pstChn = &g_stAi.astDev[AiDev].astChn[AiChn];
     pthread_mutex_lock(&pstChn->stLock);
     pstPool = pstChn->pstStreamPool;
-    if (pstPool != NULL && (pstStream->u32SlotId >= pstPool->u32SlotCnt ||
-        pstPool->pstSlots[pstStream->u32SlotId].eState != AI_SLOT_HELD ||
-        pstPool->pstSlots[pstStream->u32SlotId].u32Seq != pstStream->u32Seq ||
-        pstStream->pu8Data != pstPool->pu8Mem + (size_t)pstStream->u32SlotId * pstPool->u32SlotBytes))
+    if (pstPool != NULL && (u32Gen != pstPool->u32Gen || u32SlotId >= pstPool->u32SlotCnt ||
+        pstPool->pstSlots[u32SlotId].eState != AI_SLOT_HELD ||
+        pstPool->pstSlots[u32SlotId].u32Seq != pstStream->u32Seq ||
+        pstStream->pu8Data != pstPool->pu8Mem + (size_t)u32SlotId * pstPool->u32SlotBytes))
         pstPool = NULL;
     if (pstPool == NULL) {
         for (ppstLink = &pstChn->pstStreamOrphans; *ppstLink != NULL; ppstLink = &(*ppstLink)->pstNext) {
             AiStreamPool *pstCand = *ppstLink;
 
-            if (pstStream->u32SlotId < pstCand->u32SlotCnt &&
-                pstCand->pstSlots[pstStream->u32SlotId].eState == AI_SLOT_HELD &&
-                pstCand->pstSlots[pstStream->u32SlotId].u32Seq == pstStream->u32Seq &&
-                pstStream->pu8Data == pstCand->pu8Mem + (size_t)pstStream->u32SlotId * pstCand->u32SlotBytes) {
+            if (u32Gen == pstCand->u32Gen && u32SlotId < pstCand->u32SlotCnt &&
+                pstCand->pstSlots[u32SlotId].eState == AI_SLOT_HELD &&
+                pstCand->pstSlots[u32SlotId].u32Seq == pstStream->u32Seq &&
+                pstStream->pu8Data == pstCand->pu8Mem + (size_t)u32SlotId * pstCand->u32SlotBytes) {
                 pstPool = pstCand;
                 break;
             }
@@ -2419,14 +2438,22 @@ S32 AI_ReleaseStream(AI_DEV AiDev, AI_CHN AiChn, const AudioStreamS *pstStream) 
     }
     if (pstPool == NULL) {
         pthread_mutex_unlock(&pstChn->stLock);
-        AI_LOG_ERR("dev %d chn %d: stream (slot %u, seq %u) is not on loan", AiDev, AiChn, pstStream->u32SlotId,
+        AI_LOG_ERR("dev %d chn %d: stream (slot %u, seq %u) is not on loan", AiDev, AiChn, u32SlotId,
             pstStream->u32Seq);
         return SYS_ERR_INVAL;
     }
-    pstPool->pstSlots[pstStream->u32SlotId].eState = AI_SLOT_FREE;
+    pstPool->pstSlots[u32SlotId].eState = AI_SLOT_FREE;
     pstPool->u32HeldCnt--;
-    if (ppstLink == NULL)
+    if (ppstLink != NULL) {
+        if (pstPool->u32HeldCnt == 0) {
+            /* The retired pool held its last on-loan stream frame. */
+            *ppstLink = pstPool->pstNext;
+            free(pstPool);
+        }
+    } else {
+        /* A reader may be waiting for the held-frame limit to drop. */
         pthread_cond_broadcast(&pstChn->stCond);
+    }
     pthread_mutex_unlock(&pstChn->stLock);
 
     return SYS_ERR_OK;

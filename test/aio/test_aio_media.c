@@ -1646,6 +1646,212 @@ static void test_aec_vqe(void) {
     REQUIRE(dErle > 10.0);
 }
 
+
+/* ======================== Decoder non-blocking recovery ======================== */
+
+/*
+ * P1 ao.c:2956 — After the send queue fills up, non-blocking sends keep
+ * flowing once the playback thread drains frames, without any Drain or
+ * end-of-stream call.  ao_chn_pop pumps the decoder, so every played period
+ * admits exactly one more packet.
+ */
+static void test_ao_decoder_nonblock_recovery(void) {
+    AoDecChnAttrS stAttr;
+    U8 au8Buf[PERIOD];
+    AudioStreamS stStream;
+    AoChnStateS stStat;
+    U32 i;
+
+    REQUIRE_EQ(ao_up(RATE, 1, PERIOD, FRM_NUM), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+    memset(&stAttr, 0, sizeof(stAttr));
+    stAttr.eCodecType = AUDIO_CODEC_G711A;
+    stAttr.eMode = AO_DEC_MODE_PACK;
+    REQUIRE_EQ(AO_EnableDecChn(0, 0, &stAttr), SYS_ERR_OK);
+
+    for (i = 0; i < PERIOD; i++)
+        au8Buf[i] = aio_g711_alaw_encode((S16)(i * 5));
+    memset(&stStream, 0, sizeof(stStream));
+    stStream.pu8Data = au8Buf;
+    stStream.u32Len = PERIOD;
+
+    /* Fill the send queue (16 frames). */
+    for (i = 0; i < 16; i++)
+        REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_TRUE), SYS_ERR_OK);
+    REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
+    REQUIRE_EQ(stStat.u32ChnBusyNum, 16);
+
+    /* Packet 17 decodes into the stage; packet 18 lands in the decoder input
+     * buffer: the state that used to wedge every further non-blocking send. */
+    REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_FALSE), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_FALSE), SYS_ERR_OK);
+
+    /* Recovery: each played period frees room for one more packet, with no
+     * drain and no end-of-stream anywhere in this loop. */
+    for (i = 0; i < 8; i++) {
+        REQUIRE(fake_playback_advance(1));
+        REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_FALSE), SYS_ERR_OK);
+        REQUIRE_EQ(AO_QueryChnStat(0, 0, &stStat), SYS_ERR_OK);
+        REQUIRE(stStat.u32ChnBusyNum > 0);
+    }
+
+    REQUIRE_EQ(AO_ClearChnBuf(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableDecChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableChn(0, 0), SYS_ERR_OK);
+    ao_down();
+}
+
+/* ======================== Decoder PTS not set by rejected packet ======================== */
+
+/*
+ * P2 ao.c:2814 — A packet rejected before any data is accepted must not
+ * anchor the playback PTS: the next valid packet anchors it instead.
+ */
+static void test_ao_decoder_pts_on_reject(void) {
+    AoDecChnAttrS stAttr;
+    U8 au8Buf[5000];
+    U8 au8Good[PERIOD];
+    AudioStreamS stStream;
+    AoPlaybackPositionS stPos;
+    U32 i;
+
+    REQUIRE_EQ(ao_up(RATE, 1, PERIOD, FRM_NUM), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+    memset(&stAttr, 0, sizeof(stAttr));
+    stAttr.eCodecType = AUDIO_CODEC_G711A;
+    stAttr.eMode = AO_DEC_MODE_PACK;
+    REQUIRE_EQ(AO_EnableDecChn(0, 0, &stAttr), SYS_ERR_OK);
+
+    for (i = 0; i < PERIOD; i++)
+        au8Good[i] = aio_g711_alaw_encode((S16)(i * 3));
+
+    /* Oversized packet: rejected with INVAL, nothing consumed; PTS=100 must
+     * not be committed. */
+    memset(au8Buf, 0, sizeof(au8Buf));
+    memset(&stStream, 0, sizeof(stStream));
+    stStream.pu8Data = au8Buf;
+    stStream.u32Len = sizeof(au8Buf);
+    stStream.u64PTS = 100;
+    REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_TRUE), SYS_ERR_INVAL);
+
+    /* Valid packet with PTS=700 anchors playback instead. */
+    stStream.pu8Data = au8Good;
+    stStream.u32Len = PERIOD;
+    stStream.u64PTS = 700;
+    REQUIRE_EQ(AO_SendStream(0, 0, &stStream, MPP_TRUE), SYS_ERR_OK);
+
+    REQUIRE(fake_playback_advance(FRM_NUM + 1));
+    REQUIRE_EQ(AO_DrainChn(0, 0, 1000), SYS_ERR_OK);
+
+    REQUIRE_EQ(AO_QueryPlaybackPosition(0, 0, &stPos), SYS_ERR_OK);
+    REQUIRE(stPos.u64PlayedPTS >= 700 && stPos.u64PlayedPTS < 1000);
+
+    REQUIRE_EQ(AO_DisableDecChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableChn(0, 0), SYS_ERR_OK);
+    ao_down();
+}
+
+/* ======================== AEC reference track/gain ======================== */
+
+/*
+ * P1 ao.c:1099 — The AEC reference must carry the device-level track mode
+ * and gain: muted playback publishes an all-zero reference, and a BOTH_RIGHT
+ * track publishes the right channel on both reference channels.
+ */
+static void test_aec_ref_track_gain(void) {
+    AioDevAttrS stAttr2ch = make_attr(RATE, 2, PERIOD, FRM_NUM);
+    AudioFrameS stFrame;
+    AecFrameS stAec;
+    AudioFrameS stOut;
+    int16_t as16Both[PERIOD * 2];
+    AudioFadeS stFade;
+    BOOL bHit;
+    U32 j, k;
+
+    fake_reset();
+    REQUIRE_EQ(AI_Init(), SYS_ERR_OK);
+    REQUIRE_EQ(AO_Init(), SYS_ERR_OK);
+    REQUIRE_EQ(AI_SetDevAttr(0, &stAttr2ch), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetDevAttr(0, &stAttr2ch), SYS_ERR_OK);
+    REQUIRE_EQ(AI_EnableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_EnableChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AI_EnableAecRef(0, 0, 0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AI_EnableChn(0, 0), SYS_ERR_OK);
+
+    for (j = 0; j < PERIOD; j++) {
+        as16Both[j * 2] = 1000;
+        as16Both[j * 2 + 1] = -1000;
+    }
+    stOut = make_frame((U8 *)as16Both, RATE, 2, PERIOD);
+    memset(&stFade, 0, sizeof(stFade));
+
+    /* Muted device: every published reference period must be zero. */
+    REQUIRE_EQ(AO_SetMute(0, MPP_TRUE, &stFade), SYS_ERR_OK);
+    bHit = MPP_FALSE;
+    for (k = 0; k < 40 && !bHit; k++) {
+        REQUIRE_EQ(AO_SendFrame(0, 0, &stOut, AIO_NO_BLOCK), SYS_ERR_OK);
+        REQUIRE(fake_playback_advance(1));
+        REQUIRE(fake_capture_advance(1));
+        memset(&stAec, 0xAA, sizeof(stAec));
+        REQUIRE_EQ(AI_GetFrame(0, 0, &stFrame, &stAec, AIO_NO_BLOCK), SYS_ERR_OK);
+        if (stAec.bValid) {
+            int16_t as16Ref[PERIOD * 2];
+
+            memcpy(as16Ref, stAec.stRefFrame.pu8Data, sizeof(as16Ref));
+            for (j = 0; j < PERIOD * 2u; j++)
+                REQUIRE_EQ(as16Ref[j], 0);
+            REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, &stAec), SYS_ERR_OK);
+            bHit = MPP_TRUE;
+        } else {
+            REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, NULL), SYS_ERR_OK);
+        }
+    }
+    REQUIRE(bHit == MPP_TRUE);
+
+    /* BOTH_RIGHT track: both reference channels carry the right value.
+     * Skip all-zero reference periods (silence / underrun) which carry
+     * no channel data to verify. */
+    REQUIRE_EQ(AO_SetMute(0, MPP_FALSE, &stFade), SYS_ERR_OK);
+    REQUIRE_EQ(AO_SetTrackMode(0, AUDIO_TRACK_BOTH_RIGHT), SYS_ERR_OK);
+    bHit = MPP_FALSE;
+    for (k = 0; k < 40 && !bHit; k++) {
+        REQUIRE_EQ(AO_SendFrame(0, 0, &stOut, AIO_NO_BLOCK), SYS_ERR_OK);
+        REQUIRE(fake_playback_advance(1));
+        REQUIRE(fake_capture_advance(1));
+        memset(&stAec, 0xAA, sizeof(stAec));
+        REQUIRE_EQ(AI_GetFrame(0, 0, &stFrame, &stAec, AIO_NO_BLOCK), SYS_ERR_OK);
+        if (stAec.bValid) {
+            int16_t as16Ref[PERIOD * 2];
+
+            memcpy(as16Ref, stAec.stRefFrame.pu8Data, sizeof(as16Ref));
+            /* Only verify periods that actually carried our audio frame; a
+             * silence/underrun period from the queue being empty is all zeros
+             * and does not exercise the track-mode path. */
+            if (as16Ref[1] != 0) {
+                for (j = 0; j < PERIOD; j++) {
+                    REQUIRE_EQ(as16Ref[j * 2], -1000);
+                    REQUIRE_EQ(as16Ref[j * 2 + 1], -1000);
+                }
+                REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, &stAec), SYS_ERR_OK);
+                bHit = MPP_TRUE;
+            } else {
+                REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, &stAec), SYS_ERR_OK);
+            }
+        } else {
+            REQUIRE_EQ(AI_ReleaseFrame(0, 0, &stFrame, NULL), SYS_ERR_OK);
+        }
+    }
+    REQUIRE(bHit == MPP_TRUE);
+
+    REQUIRE_EQ(AI_DisableChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableChn(0, 0), SYS_ERR_OK);
+    REQUIRE_EQ(AI_DisableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DisableDev(0), SYS_ERR_OK);
+    REQUIRE_EQ(AI_DeInit(), SYS_ERR_OK);
+    REQUIRE_EQ(AO_DeInit(), SYS_ERR_OK);
+}
+
 int main(void) {
     RUN(test_ai_encoder_register);
     RUN(test_ai_encoder_builtin);
@@ -1658,6 +1864,9 @@ int main(void) {
     RUN(test_ao_decoder_stream_rules);
     RUN(test_aec_ref);
     RUN(test_aec_vqe);
+    RUN(test_ao_decoder_nonblock_recovery);
+    RUN(test_ao_decoder_pts_on_reject);
+    RUN(test_aec_ref_track_gain);
     printf("all media tests passed\n");
 
     return 0;
