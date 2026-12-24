@@ -4,6 +4,7 @@
 No camera, network, downloaded data, or root privileges are needed.
 """
 import csv
+import hashlib
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -29,6 +30,17 @@ def probe(path):
         '-of', 'json', path]).stdout)['packets']
 
 
+def packets(ledger, elementary):
+    with ledger.open() as stream, elementary.open('rb') as payload:
+        rows = list(csv.DictReader(stream))
+        for row in rows:
+            data = payload.read(int(row['size']))
+            assert len(data) == int(row['size'])
+            row['sha256'] = hashlib.sha256(data).hexdigest()
+        assert not payload.read(1)
+        return rows
+
+
 def main():
     if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
         print('SKIP: ffmpeg and ffprobe required for generated fixtures')
@@ -49,8 +61,7 @@ def main():
             ledger = root / f'{codec}.csv'
             elementary = root / f'{codec}.es'
             run([binary, video, ledger, elementary])
-            with ledger.open() as stream:
-                actual = list(csv.DictReader(stream))
+            actual = packets(ledger, elementary)
             reference = probe(video)
             assert len(actual) == len(reference) == 15
             assert [int(row['pts_us']) for row in actual] == [
@@ -59,16 +70,14 @@ def main():
                 assert [(int(row['size']), row['sha256']) for row in actual] == [
                     (int(row['size']), row['data_hash'].split(':')[1].lower()) for row in reference]
                 uri_ledger = root / 'mjpeg-file-uri.csv'
-                run([binary, f'file://{video}', uri_ledger])
-                with uri_ledger.open() as stream:
-                    assert list(csv.DictReader(stream)) == actual
+                run([binary, f'file://{video}', uri_ledger, root / 'uri.es'])
+                assert packets(uri_ledger, root / 'uri.es') == actual
                 # Existing MP4 backend remains byte-identical on the same samples.
                 mp4 = root / 'mjpeg.mp4'
                 run(['ffmpeg', '-nostdin', '-v', 'error', '-i', video,
                      '-map', '0:v:0', '-c:v', 'copy', mp4])
-                run([binary, mp4, root / 'mp4.csv'])
-                with (root / 'mp4.csv').open() as stream:
-                    mp4_rows = list(csv.DictReader(stream))
+                run([binary, mp4, root / 'mp4.csv', root / 'mp4.es'])
+                mp4_rows = packets(root / 'mp4.csv', root / 'mp4.es')
                 assert [r['sha256'] for r in actual] == [r['sha256'] for r in mp4_rows]
             else:
                 expected = root / f'{codec}-reference.es'
@@ -82,9 +91,8 @@ def main():
         run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
              'testsrc2=size=1280x720:rate=30', '-vf', 'noise=alls=100:allf=t+u',
              '-frames:v', '2', '-c:v', 'mjpeg', '-threads', '1', '-q:v', '1', large])
-        run([binary, large, root / 'large.csv'])
-        with (root / 'large.csv').open() as stream:
-            actual = list(csv.DictReader(stream))
+        run([binary, large, root / 'large.csv', root / 'large.es'])
+        actual = packets(root / 'large.csv', root / 'large.es')
         reference = probe(large)
         assert max(int(row['size']) for row in actual) > 512 * 1024
         assert [r['sha256'] for r in actual] == [r['data_hash'].split(':')[1].lower() for r in reference]

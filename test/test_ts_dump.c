@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../mpi/demux/container/ts/ts_demuxer.h"
+#include "adapter/ts_demuxer.h"
 #include "demux/demux_api.h"
 
 int main(int argc, char *argv[]) {
