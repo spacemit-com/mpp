@@ -178,8 +178,7 @@ static U32 getStartCodeSize(const U8 *data, U32 length) {
 
 /* Returns the NALU type for H264/H265 payloads (with or without start code),
  * or -1 on error. */
-static S32 getNaluType(ALLinlonv5v7EncContext *context,
-                       const U8 *data, U32 length) {
+static S32 getNaluType(ALLinlonv5v7EncContext *context, const U8 *data, U32 length) {
     U32 offset;
     if (!context || !data || length < 1)
         return -1;
@@ -193,8 +192,7 @@ static S32 getNaluType(ALLinlonv5v7EncContext *context,
     return -1;
 }
 
-static BOOL isKeySlice(ALLinlonv5v7EncContext *context,
-                       const U8 *data, U32 length) {
+static BOOL isKeySlice(ALLinlonv5v7EncContext *context, const U8 *data, U32 length) {
     const S32 nalu_type = getNaluType(context, data, length);
     if (context->eCodecType == MPP_STREAM_CODEC_H265)
         return nalu_type >= 16 && nalu_type <= 23;
@@ -964,7 +962,7 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
     if ((b->flags & V4L2_BUF_FLAG_MVX_CODEC_CONFIG) == V4L2_BUF_FLAG_MVX_CODEC_CONFIG) {
         const U8 *header_data =
             (context->eCodecType == MPP_STREAM_CODEC_H265 ||
-             context->eCodecType == MPP_STREAM_CODEC_VP9)
+                context->eCodecType == MPP_STREAM_CODEC_VP9)
                 ? getUserPtrForHevcAndVp9Encode(buffer, 0)
                 : getUserPtr(buffer, 0);
         const S32 nalu_type = getNaluType(context, header_data, b->bytesused);
@@ -979,7 +977,7 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
 
         /* Prepend annexb start code if the hardware omitted it. */
         const U32 prefix = (getStartCodeSize(header_data, b->bytesused) == 0)
-                           ? (U32)sizeof(annexb_start_code) : 0u;
+                            ? (U32)sizeof(annexb_start_code) : 0u;
         const U32 old_size   = context->nHeaderSize;
         const U32 new_size   = old_size + prefix + b->bytesused;
         U8 *new_header = (U8 *)realloc(context->pHeader, new_size);
@@ -1004,7 +1002,7 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
 
     const U8 *encoded_data =
         (context->eCodecType == MPP_STREAM_CODEC_H265 ||
-         context->eCodecType == MPP_STREAM_CODEC_VP9)
+            context->eCodecType == MPP_STREAM_CODEC_VP9)
             ? getUserPtrForHevcAndVp9Encode(buffer, 0)
             : getUserPtr(buffer, 0);
 
@@ -1012,8 +1010,8 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
      * slice of a frame.  Use them to detect frame boundaries. */
     const BOOL bLastSlice =
         (b->flags & (V4L2_BUF_FLAG_KEYFRAME |
-                     V4L2_BUF_FLAG_PFRAME   |
-                     V4L2_BUF_FLAG_BFRAME)) != 0;
+                    V4L2_BUF_FLAG_PFRAME   |
+                    V4L2_BUF_FLAG_BFRAME)) != 0;
 
     /* Prepend SPS/PPS before the first IDR slice, detected via NAL header
      * (not via bKeyFrame which is only reliable on the last slice). */
