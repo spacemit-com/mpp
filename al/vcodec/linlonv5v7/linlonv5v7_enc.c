@@ -154,6 +154,36 @@ struct _ALLinlonv5v7EncContext {
     U32 nHeaderSize;
 };
 
+/* Returns the length of the annexb start code at the beginning of data,
+ * or 0 if none is present. */
+static U32 getStartCodeSize(const U8 *data, U32 length) {
+    if (!data)
+        return 0;
+    if (length >= 4 && data[0] == 0 && data[1] == 0 &&
+        data[2] == 0 && data[3] == 1)
+        return 4;
+    if (length >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+        return 3;
+    return 0;
+}
+
+/* Returns the NALU type for H264/H265 payloads (with or without start code),
+ * or -1 on error. */
+static S32 getNaluType(ALLinlonv5v7EncContext *context,
+                       const U8 *data, U32 length) {
+    U32 offset;
+    if (!context || !data || length < 1)
+        return -1;
+    offset = getStartCodeSize(data, length);
+    if (offset >= length)
+        return -1;
+    if (context->eCodecType == MPP_STREAM_CODEC_H265)
+        return (data[offset] >> 1) & 0x3f;
+    if (context->eCodecType == MPP_STREAM_CODEC_H264)
+        return data[offset] & 0x1f;
+    return -1;
+}
+
 /***
  * V4L2_CID_MVE_VIDEO_FRAME_RATE
  *
@@ -902,27 +932,44 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
         return MPP_CODER_NO_DATA;
     struct v4l2_buffer *b = getV4l2Buffer(buffer);
 
-    // stash SPS/PPS
+    static const U8 annexb_start_code[] = {0, 0, 0, 1};
+
+    // stash SPS/PPS (accumulate with annexb prefix; reset on new SPS)
     if ((b->flags & V4L2_BUF_FLAG_MVX_CODEC_CONFIG) == V4L2_BUF_FLAG_MVX_CODEC_CONFIG) {
-        if (context->nHeaderSize == 0) {
-            context->pHeader = malloc(b->bytesused);
-            context->nHeaderSize = b->bytesused;
-        } else if (context->nHeaderSize < b->bytesused) {
-            void *temp = realloc(context->pHeader, b->bytesused);
-            if (temp == NULL) {
-                free(context->pHeader);
-                context->pHeader = NULL;
-                context->nHeaderSize = 0;
-            }
-            context->pHeader = temp;
-            context->nHeaderSize = b->bytesused;
+        const U8 *header_data =
+            (context->eCodecType == MPP_STREAM_CODEC_H265 ||
+             context->eCodecType == MPP_STREAM_CODEC_VP9)
+                ? getUserPtrForHevcAndVp9Encode(buffer, 0)
+                : getUserPtr(buffer, 0);
+        const S32 nalu_type = getNaluType(context, header_data, b->bytesused);
+
+        /* SPS (H264=7, H265=32) starts a new header sequence; discard old. */
+        if ((context->eCodecType == MPP_STREAM_CODEC_H265 && nalu_type == 32) ||
+            (context->eCodecType == MPP_STREAM_CODEC_H264 && nalu_type == 7)) {
+            free(context->pHeader);
+            context->pHeader = NULL;
+            context->nHeaderSize = 0;
         }
-        if (context->pHeader != NULL) {
-            if (context->eCodecType == MPP_STREAM_CODEC_H265 || context->eCodecType == MPP_STREAM_CODEC_VP9) {
-                memcpy(context->pHeader, getUserPtrForHevcAndVp9Encode(buffer, 0), b->bytesused);
-            } else {
-                memcpy(context->pHeader, getUserPtr(buffer, 0), b->bytesused);
+
+        /* Prepend annexb start code if the hardware omitted it. */
+        const U32 prefix = (getStartCodeSize(header_data, b->bytesused) == 0)
+                           ? (U32)sizeof(annexb_start_code) : 0u;
+        const U32 old_size   = context->nHeaderSize;
+        const U32 new_size   = old_size + prefix + b->bytesused;
+        U8 *new_header = (U8 *)realloc(context->pHeader, new_size);
+        if (!new_header) {
+            free(context->pHeader);
+            context->pHeader = NULL;
+            context->nHeaderSize = 0;
+        } else {
+            context->pHeader = new_header;
+            U8 *dst = context->pHeader + old_size;
+            if (prefix > 0) {
+                memcpy(dst, annexb_start_code, prefix);
+                dst += prefix;
             }
+            memcpy(dst, header_data, b->bytesused);
+            context->nHeaderSize = new_size;
         }
         resetVendorFlags(buffer);
         queueBuffer(getOutputPort(context->stCodec), buffer);
