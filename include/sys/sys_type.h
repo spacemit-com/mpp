@@ -92,6 +92,10 @@ typedef struct _StreamBufferInfo {
     U32 u32Size;
     BOOL bKeyFrame;
     BOOL bEndOfStream;
+    BOOL bLastSlice;  /**< True when this buffer completes the coded frame.
+                       *   Always true in single-slice mode.
+                       *   In slice mode (s32SliceSpacing > 0) only the final
+                       *   slice of each frame has this set. */
     MppStreamCodecType eCodecType;
     U64 u64PTS;
     U32 u32Width;
