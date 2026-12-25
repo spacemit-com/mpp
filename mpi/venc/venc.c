@@ -1056,3 +1056,75 @@ S32 VENC_SetForceIDR(S32 s32ChnId) {
     pthread_mutex_unlock(&pChn->lock);
     return (ret == MPP_OK) ? ERR_VENC_OK : ret;
 }
+
+S32 VENC_SetMirror(S32 s32ChnId, const VencMirrorAttr *pstMirrorAttr) {
+    if (!pstMirrorAttr)
+        return ERR_VENC_NULL_PTR;
+    if (!venc_chn_valid(s32ChnId))
+        return ERR_VENC_INVALID_CHN;
+
+    VencChnCtx *pChn = &g_stChn[s32ChnId];
+    pthread_mutex_lock(&pChn->lock);
+
+    if (!pChn->bUsed || pChn->eState != VENC_CHN_STATE_STARTED) {
+        pthread_mutex_unlock(&pChn->lock);
+        return ERR_VENC_NOT_STARTED;
+    }
+
+    S32 ret = pChn->stOps.set_para(pChn->pAlCtx, VENC_CMD_SET_MIRROR, pstMirrorAttr);
+    if (ret != MPP_OK) {
+        error("VENC_SetMirror failed: chn %d, mirror %d, ret %d",
+            s32ChnId, pstMirrorAttr->s32Mirror, ret);
+    }
+
+    pthread_mutex_unlock(&pChn->lock);
+    return (ret == MPP_OK) ? ERR_VENC_OK : ret;
+}
+
+S32 VENC_SetROI(S32 s32ChnId, const VencRoiAttr *pstRoiAttr) {
+    if (!pstRoiAttr)
+        return ERR_VENC_NULL_PTR;
+    if (!venc_chn_valid(s32ChnId))
+        return ERR_VENC_INVALID_CHN;
+
+    VencChnCtx *pChn = &g_stChn[s32ChnId];
+    pthread_mutex_lock(&pChn->lock);
+
+    if (!pChn->bUsed || pChn->eState != VENC_CHN_STATE_STARTED) {
+        pthread_mutex_unlock(&pChn->lock);
+        return ERR_VENC_NOT_STARTED;
+    }
+
+    S32 ret = pChn->stOps.set_para(pChn->pAlCtx, VENC_CMD_SET_ROI, pstRoiAttr);
+    if (ret != MPP_OK) {
+        error("VENC_SetROI failed: chn %d, numRoi %u, ret %d",
+            s32ChnId, pstRoiAttr->u8NumRoi, ret);
+    }
+
+    pthread_mutex_unlock(&pChn->lock);
+    return (ret == MPP_OK) ? ERR_VENC_OK : ret;
+}
+
+S32 VENC_SetSlice(S32 s32ChnId, const VencSliceAttr *pstSliceAttr) {
+    if (!pstSliceAttr)
+        return ERR_VENC_NULL_PTR;
+    if (!venc_chn_valid(s32ChnId))
+        return ERR_VENC_INVALID_CHN;
+
+    VencChnCtx *pChn = &g_stChn[s32ChnId];
+    pthread_mutex_lock(&pChn->lock);
+
+    if (!pChn->bUsed || pChn->eState != VENC_CHN_STATE_STARTED) {
+        pthread_mutex_unlock(&pChn->lock);
+        return ERR_VENC_NOT_STARTED;
+    }
+
+    S32 ret = pChn->stOps.set_para(pChn->pAlCtx, VENC_CMD_SET_SLICE, pstSliceAttr);
+    if (ret != MPP_OK) {
+        error("VENC_SetSlice failed: chn %d, spacing %d, ret %d",
+            s32ChnId, pstSliceAttr->s32Spacing, ret);
+    }
+
+    pthread_mutex_unlock(&pChn->lock);
+    return (ret == MPP_OK) ? ERR_VENC_OK : ret;
+}
