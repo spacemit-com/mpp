@@ -152,6 +152,15 @@ struct _ALLinlonv5v7EncContext {
      */
     U8 *pHeader;
     U32 nHeaderSize;
+
+    /***
+     * Slice streaming state.
+     * bFrameStart is true when the next output buffer begins a new frame.
+     * In slice mode (s32SliceSpacing > 0) the hardware sets KEYFRAME/PFRAME/
+     * BFRAME flags only on the LAST slice, so we detect IDR slices via NAL
+     * header inspection on the FIRST slice instead.
+     */
+    BOOL bFrameStart;
 };
 
 /* Returns the length of the annexb start code at the beginning of data,
@@ -182,6 +191,16 @@ static S32 getNaluType(ALLinlonv5v7EncContext *context,
     if (context->eCodecType == MPP_STREAM_CODEC_H264)
         return data[offset] & 0x1f;
     return -1;
+}
+
+static BOOL isKeySlice(ALLinlonv5v7EncContext *context,
+                       const U8 *data, U32 length) {
+    const S32 nalu_type = getNaluType(context, data, length);
+    if (context->eCodecType == MPP_STREAM_CODEC_H265)
+        return nalu_type >= 16 && nalu_type <= 23;
+    if (context->eCodecType == MPP_STREAM_CODEC_H264)
+        return nalu_type == 5;
+    return MPP_FALSE;
 }
 
 /***
@@ -645,6 +664,13 @@ S32 al_enc_init(ALBaseContext *ctx, const VencChnAttr *pstAttr, const AlEncCallb
         setPFrames(context, pstAttr->u32Gop);
     if (pstAttr->u32FrameRate > 0)
         setEncoderFramerate(context, pstAttr->u32FrameRate);
+    if (pstAttr->s32SliceSpacing > 0) {
+        setEncSliceSpacing(getOutputPort(context->stCodec), pstAttr->s32SliceSpacing);
+        /* One NAL unit per output buffer so the caller can process each slice
+         * individually and detect frame boundaries via the bLastSlice flag. */
+        setNALU(getOutputPort(context->stCodec), NALU_FORMAT_ONE_NALU_PER_BUFFER);
+    }
+    context->bFrameStart = MPP_TRUE;
     setEncoderRotation(context, context->nRotation);
 
     // setformat, allocate buffer, stream on
@@ -976,11 +1002,37 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
         return MPP_CODER_NO_DATA;
     }
 
-    BOOL bKeyFrame = (b->flags & V4L2_BUF_FLAG_KEYFRAME) ? MPP_TRUE : MPP_FALSE;
-    U32 u32HeaderSize = (bKeyFrame && context->pHeader) ? context->nHeaderSize : 0;
-    U32 u32PayloadSize = b->bytesused + u32HeaderSize;
+    const U8 *encoded_data =
+        (context->eCodecType == MPP_STREAM_CODEC_H265 ||
+         context->eCodecType == MPP_STREAM_CODEC_VP9)
+            ? getUserPtrForHevcAndVp9Encode(buffer, 0)
+            : getUserPtr(buffer, 0);
 
-    /* capacity check before any memcpy (the legacy plugin copied unchecked) */
+    /* In slice mode, KEYFRAME/PFRAME/BFRAME flags are set only on the last
+     * slice of a frame.  Use them to detect frame boundaries. */
+    const BOOL bLastSlice =
+        (b->flags & (V4L2_BUF_FLAG_KEYFRAME |
+                     V4L2_BUF_FLAG_PFRAME   |
+                     V4L2_BUF_FLAG_BFRAME)) != 0;
+
+    /* Prepend SPS/PPS before the first IDR slice, detected via NAL header
+     * (not via bKeyFrame which is only reliable on the last slice). */
+    const BOOL prepend_header =
+        context->bFrameStart &&
+        isKeySlice(context, encoded_data, b->bytesused) &&
+        context->pHeader != NULL;
+
+    /* Compute output size, accounting for annexb start codes. */
+    const U32 header_prefix =
+        (prepend_header && getStartCodeSize(context->pHeader, context->nHeaderSize) == 0)
+            ? (U32)sizeof(annexb_start_code) : 0u;
+    const U32 payload_prefix =
+        (getStartCodeSize(encoded_data, b->bytesused) == 0)
+            ? (U32)sizeof(annexb_start_code) : 0u;
+    const U32 u32PayloadSize =
+        (prepend_header ? (header_prefix + context->nHeaderSize) : 0u) +
+        payload_prefix + b->bytesused;
+
     if (u32PayloadSize > u32Capacity) {
         error("output stream buffer too small: need %u, have %u", u32PayloadSize, u32Capacity);
         resetVendorFlags(buffer);
@@ -988,10 +1040,13 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
         return MPP_OUT_OF_MEM;
     }
 
-    // add SPS/PPS to IDR
-    if (u32HeaderSize > 0) {
-        memcpy(out_ptr, context->pHeader, u32HeaderSize);
-        out_ptr += u32HeaderSize;
+    if (prepend_header) {
+        if (header_prefix > 0) {
+            memcpy(out_ptr, annexb_start_code, header_prefix);
+            out_ptr += header_prefix;
+        }
+        memcpy(out_ptr, context->pHeader, context->nHeaderSize);
+        out_ptr += context->nHeaderSize;
     }
 
     if (!V4L2_TYPE_IS_OUTPUT(b->type) && b->flags & V4L2_BUF_FLAG_LAST) {
@@ -999,19 +1054,24 @@ S32 al_enc_request_output_stream(ALBaseContext *ctx, StreamBufferInfo *pstStream
         context->bOutputEos = MPP_TRUE;
     }
 
-    if (context->eCodecType == MPP_STREAM_CODEC_H265 || context->eCodecType == MPP_STREAM_CODEC_VP9) {
-        memcpy(out_ptr, getUserPtrForHevcAndVp9Encode(buffer, 0), b->bytesused);
-    } else {
-        memcpy(out_ptr, getUserPtr(buffer, 0), b->bytesused);
+    if (payload_prefix > 0) {
+        memcpy(out_ptr, annexb_start_code, payload_prefix);
+        out_ptr += payload_prefix;
     }
+    memcpy(out_ptr, encoded_data, b->bytesused);
 
-    pstStream->u32Size = u32PayloadSize;
-    pstStream->u64PTS = (U64)(b->timestamp.tv_sec * 1000000 + b->timestamp.tv_usec);
-    pstStream->bKeyFrame = bKeyFrame;
-    pstStream->bEndOfStream = context->bOutputEos;
-    pstStream->eCodecType = context->eCodecType;
-    pstStream->u32Width = (U32)context->nWidth;
-    pstStream->u32Height = (U32)context->nHeight;
+    /* Advance frame-start tracker: next buffer begins a new frame only after
+     * the current frame's last slice has been emitted. */
+    context->bFrameStart = bLastSlice;
+
+    pstStream->u32Size       = u32PayloadSize;
+    pstStream->u64PTS        = (U64)(b->timestamp.tv_sec * 1000000 + b->timestamp.tv_usec);
+    pstStream->bKeyFrame     = (b->flags & V4L2_BUF_FLAG_KEYFRAME) ? MPP_TRUE : MPP_FALSE;
+    pstStream->bLastSlice    = bLastSlice;
+    pstStream->bEndOfStream  = context->bOutputEos;
+    pstStream->eCodecType    = context->eCodecType;
+    pstStream->u32Width      = (U32)context->nWidth;
+    pstStream->u32Height     = (U32)context->nHeight;
 
     resetVendorFlags(buffer);
     queueBuffer(getOutputPort(context->stCodec), buffer);
