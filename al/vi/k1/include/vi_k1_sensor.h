@@ -16,6 +16,9 @@
 
 #include "vi_k1_ctx.h"
 
+VOID K1_VI_DiscoverSensors(VOID);
+/* Returns the physical sensor ID, or a negative K1 VI error. */
+S32 K1_VI_GetSensorId(VI_DEV ViDev);
 S32 K1_VI_TryAutoInitSensor(VI_DEV ViDev);
 S32 K1_VI_DeInitSensor(VI_DEV ViDev);
 S32 K1_VI_StartSensor(VI_DEV ViDev);

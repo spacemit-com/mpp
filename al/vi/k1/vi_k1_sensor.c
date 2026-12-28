@@ -8,11 +8,13 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 #include "include/vi_k1_defs.h"
 #include "include/vi_k1_ctx.h"
 #include "include/vi_k1_sensor.h"
-#include "include/vi_k1_common.h"
+
+#define K1_VI_SENSOR_BOARD_ID 1
 
 static BOOL K1_VI_IsSensorCfgMatch(const K1_VI_DEV_CTX_S *pstDevCtx, const SENSOR_CONFIG_S *pstCfg) {
     if (pstDevCtx == NULL || pstCfg == NULL)
@@ -67,16 +69,55 @@ static S32 K1_VI_GetSelectedSensorCfgIndex(const K1_VI_DEV_CTX_S *pstDevCtx) {
     return (S32)iIndex;
 }
 
+VOID K1_VI_DiscoverSensors(VOID) {
+    VI_DEV ViDev = 0;
+
+    /* CCIC enumerates physical CSI ports; VI enumerates logical pipelines. */
+    for (S32 s32SensorId = 0; s32SensorId < CCU_MAX_DEV_NUM && K1_VI_IsValidDev(ViDev); ++s32SensorId) {
+        CHAR szPath[32];
+        struct stat stNode;
+        int s32Width = 0;
+        int s32Height = 0;
+
+        snprintf(szPath, sizeof(szPath), "/dev/cam_sensor%d", s32SensorId);
+        if (stat(szPath, &stNode) != 0 || !S_ISCHR(stNode.st_mode))
+            continue;
+
+        K1_VI_DEV_CTX_S *pstDevCtx = &g_stK1ViCtx.astDevCtx[ViDev];
+        S32 s32Ret = SPM_SENSORS_MODULE_Detect_Auto(
+            pstDevCtx->szSensorName, &s32Width, &s32Height, s32SensorId, K1_VI_SENSOR_BOARD_ID);
+        if (s32Ret != 0 || pstDevCtx->szSensorName[0] == '\0') {
+            memset(pstDevCtx->szSensorName, 0, sizeof(pstDevCtx->szSensorName));
+            info("No sensor detected at physical CSI %d (ret=%d)\n", s32SensorId, s32Ret);
+            continue;
+        }
+
+        pstDevCtx->s32SensorId = s32SensorId;
+        pstDevCtx->s32DetectedWidth = s32Width;
+        pstDevCtx->s32DetectedHeight = s32Height;
+        info("Mapped logical VI dev %d to physical CSI/sensor %d (%s, %dx%d)\n",
+            ViDev, s32SensorId, pstDevCtx->szSensorName, s32Width, s32Height);
+        ++ViDev;
+    }
+}
+
+S32 K1_VI_GetSensorId(VI_DEV ViDev) {
+    if (K1_VI_IsValidDev(ViDev) != MPP_TRUE)
+        return K1_VI_ERR_INVALID_PARAM;
+
+    const K1_VI_DEV_CTX_S *pstDevCtx = &g_stK1ViCtx.astDevCtx[ViDev];
+    return pstDevCtx->szSensorName[0] != '\0' ? pstDevCtx->s32SensorId : K1_VI_ERR_NOT_SUPPORT;
+}
+
 S32 K1_VI_TryAutoInitSensor(VI_DEV ViDev) {
     K1_VI_DEV_CTX_S *pstDevCtx = NULL;
     SENSOR_CUSTOM_S stSnrCustom;
     int s32Ret = 0;
-    int s32Width = 0;
-    int s32Height = 0;
     S32 s32CfgIndex = 0;
+    S32 s32SensorId = K1_VI_GetSensorId(ViDev);
 
-    if (K1_VI_IsValidDev(ViDev) != MPP_TRUE)
-        return K1_VI_ERR_INVALID_PARAM;
+    if (s32SensorId < 0)
+        return s32SensorId;
 
     pstDevCtx = &g_stK1ViCtx.astDevCtx[ViDev];
     if (pstDevCtx->bSensorInfoValid == MPP_TRUE)
@@ -85,32 +126,23 @@ S32 K1_VI_TryAutoInitSensor(VI_DEV ViDev) {
         return K1_VI_SUCCESS;
 
     memset(&stSnrCustom, 0, sizeof(stSnrCustom));
-    stSnrCustom.dev_id = ViDev;
+    stSnrCustom.dev_id = s32SensorId;
     stSnrCustom.i2c_addr = -1;
-    stSnrCustom.board_id = 1;
+    stSnrCustom.board_id = K1_VI_SENSOR_BOARD_ID;
 
-    memset(pstDevCtx->szSensorName, 0, sizeof(pstDevCtx->szSensorName));
-    info("Detecting sensor for VI dev %u...\n", ViDev);
-    s32Ret =
-        SPM_SENSORS_MODULE_Detect_Auto(pstDevCtx->szSensorName, &s32Width, &s32Height, ViDev, stSnrCustom.board_id);
-    if (s32Ret != 0)
-        return s32Ret;
-
-    pstDevCtx->bSensorDetected = MPP_TRUE;
-
-    if (s32Width > 0 && s32Height > 0) {
-        pstDevCtx->stAttr.u32Width = (U32)s32Width;
-        pstDevCtx->stAttr.u32Height = (U32)s32Height;
+    if (pstDevCtx->s32DetectedWidth > 0 && pstDevCtx->s32DetectedHeight > 0) {
+        pstDevCtx->stAttr.u32Width = (U32)pstDevCtx->s32DetectedWidth;
+        pstDevCtx->stAttr.u32Height = (U32)pstDevCtx->s32DetectedHeight;
     }
 
     s32Ret = SPM_SENSORS_MODULE_Init(
-        &pstDevCtx->pSensorHandle, pstDevCtx->szSensorName, ViDev,
+        &pstDevCtx->pSensorHandle, pstDevCtx->szSensorName, s32SensorId,
         &pstDevCtx->stSensorModuleInfo, stSnrCustom.i2c_addr);
     info(
         "%s: SPM_SENSORS_MODULE_Init %s devId %d, i2cAddr %d, ret = %d\n",
         __func__,
         pstDevCtx->szSensorName,
-        ViDev,
+        s32SensorId,
         stSnrCustom.i2c_addr,
         s32Ret);
     if (s32Ret != 0)
@@ -253,13 +285,11 @@ S32 K1_VI_DeInitSensor(VI_DEV ViDev) {
     pstDevCtx->stSensorCapability.sensor_capability.snr_config_num = 0;
     pstDevCtx->pstSensorCfg = NULL;
     pstDevCtx->bSensorStreaming = MPP_FALSE;
-    pstDevCtx->bSensorDetected = MPP_FALSE;
 
     if (pstDevCtx->bSensorAutoManaged == MPP_TRUE) {
         pstDevCtx->bSensorInfoValid = MPP_FALSE;
         memset(&pstDevCtx->stSensorOps, 0, sizeof(pstDevCtx->stSensorOps));
         memset(&pstDevCtx->stAfOps, 0, sizeof(pstDevCtx->stAfOps));
-        memset(pstDevCtx->szSensorName, 0, sizeof(pstDevCtx->szSensorName));
         pstDevCtx->bSensorAutoManaged = MPP_FALSE;
     }
 

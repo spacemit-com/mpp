@@ -7,6 +7,7 @@
 #include "include/vi_k1_defs.h"
 #include "include/vi_k1_ctx.h"
 #include "include/vi_k1_common.h"
+#include "include/vi_k1_sensor.h"
 
 K1_VI_CTX_S g_stK1ViCtx;
 
@@ -58,7 +59,7 @@ K1_VI_RAW_CTX_S *K1_VI_FindRawCtxByAsrChn(U32 u32AsrChn) {
 }
 
 BOOL K1_VI_IsValidDev(VI_DEV ViDev) {
-    return (ViDev >= 0 && ViDev < VI_MAX_DEV_NUM) ? MPP_TRUE : MPP_FALSE;
+    return (ViDev >= 0 && ViDev < VIU_MAX_DEV_NUM && ViDev < VI_MAX_DEV_NUM) ? MPP_TRUE : MPP_FALSE;
 }
 
 BOOL K1_VI_IsValidChn(VI_CHN ViChn) {
@@ -99,7 +100,11 @@ S32 K1_VI_GetCcicChnId(VI_DEV ViDev, VI_CHN ViChn, U32 *pu32CcicChn) {
     if (ViChn != 0)
         return K1_VI_ERR_NOT_SUPPORT;
 
-    CCU_GET_CCIC_MAIN_CHN(ViDev, *pu32CcicChn);
+    S32 s32SensorId = K1_VI_GetSensorId(ViDev);
+    if (s32SensorId < 0)
+        return s32SensorId;
+
+    CCU_GET_CCIC_MAIN_CHN(s32SensorId, *pu32CcicChn);
     return K1_VI_SUCCESS;
 }
 
@@ -347,11 +352,17 @@ S32 K1_VI_ToAsrDevAttr(VI_DEV ViDev, const ViDevAttrS *pstDevAttr, K1_ASR_VI_DEV
 
     pstDevCtx = &g_stK1ViCtx.astDevCtx[ViDev];
     if (pstDevAttr->eWorkMode == VI_WORK_MODE_OFFLINE) {
+        pstAsrDevAttr->bindSensorIdx = (U32)ViDev;
         if (pstDevCtx->eOfflineRawType != VI_RAW_TYPE_UNKNOWN)
             eRawType = pstDevCtx->eOfflineRawType;
         else
             eRawType = VI_RAW_TYPE_12BIT;
     } else {
+        S32 s32SensorId = K1_VI_GetSensorId(ViDev);
+        if (s32SensorId < 0)
+            return s32SensorId;
+
+        pstAsrDevAttr->bindSensorIdx = (U32)s32SensorId;
         s32Ret = K1_VI_GetSensorRawType(pstDevCtx, &eRawType);
         if (s32Ret != K1_VI_SUCCESS)
             return s32Ret;
@@ -363,7 +374,6 @@ S32 K1_VI_ToAsrDevAttr(VI_DEV ViDev, const ViDevAttrS *pstDevAttr, K1_ASR_VI_DEV
 
     pstAsrDevAttr->width = pstDevAttr->u32Width;
     pstAsrDevAttr->height = pstDevAttr->u32Height;
-    pstAsrDevAttr->bindSensorIdx = (U32)ViDev;
     pstAsrDevAttr->mipi_lane_num = pstDevAttr->u32MipiLaneNum;
     pstAsrDevAttr->bCapture2Preview = pstDevAttr->bCapture2Preview ? true : false;
     pstAsrDevAttr->bOfflineSlice =

@@ -61,7 +61,10 @@ typedef struct _K1_VI_DEV_CTX_S {
     BOOL bSensorOpened;
     BOOL bSensorStreaming;
     BOOL bVcmOpened;
-    BOOL bSensorDetected;
+    /* Physical mapping discovered at VI init; a nonempty name makes it valid. */
+    S32 s32SensorId;
+    S32 s32DetectedWidth;
+    S32 s32DetectedHeight;
     CHAR szSensorName[32];
 } K1_VI_DEV_CTX_S;
 
