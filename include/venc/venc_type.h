@@ -153,6 +153,7 @@ typedef struct _VencChnAttr {
     U32 u32IQp;                       /**< I-frame QP (FIXQP mode) */
     U32 u32PQp;                       /**< P-frame QP (FIXQP mode) */
     U32 u32BQp;                       /**< B-frame QP (FIXQP mode) */
+    S32 s32SliceSpacing;              /**< slice spacing in macroblock rows, 0 = disabled */
 } VencChnAttr;
 
 /**

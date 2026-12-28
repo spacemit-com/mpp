@@ -185,6 +185,30 @@ S32 VENC_SetCropAttr(S32 s32ChnId, VencCropAttr *pstCropAttr);
  */
 S32 VENC_SetForceIDR(S32 s32ChnId);
 
+/**
+ * @brief  Set encoder input mirror/flip direction dynamically.
+ * @param  s32ChnId      Channel ID
+ * @param  pstMirrorAttr Pointer to mirror attributes (0=off, 1=horizontal, 2=vertical)
+ * @return 0 on success, error code on failure
+ */
+S32 VENC_SetMirror(S32 s32ChnId, const VencMirrorAttr *pstMirrorAttr);
+
+/**
+ * @brief  Set encoder ROI regions dynamically.
+ * @param  s32ChnId   Channel ID
+ * @param  pstRoiAttr Pointer to ROI attributes
+ * @return 0 on success, error code on failure
+ */
+S32 VENC_SetROI(S32 s32ChnId, const VencRoiAttr *pstRoiAttr);
+
+/**
+ * @brief  Set encoder slice spacing dynamically.
+ * @param  s32ChnId     Channel ID
+ * @param  pstSliceAttr Pointer to slice attributes (spacing in macroblock rows, 0=off)
+ * @return 0 on success, error code on failure
+ */
+S32 VENC_SetSlice(S32 s32ChnId, const VencSliceAttr *pstSliceAttr);
+
 #ifdef __cplusplus
 #if __cplusplus
 }
