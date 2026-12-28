@@ -375,6 +375,7 @@ S32 K1_VI_Init(VOID) {
     }
 
     memset(&g_stK1ViCtx, 0, sizeof(g_stK1ViCtx));
+    K1_VI_DiscoverSensors();
     g_stK1ViCtx.bInit = MPP_TRUE;
     return K1_VI_SUCCESS;
 }
@@ -455,6 +456,11 @@ S32 K1_VI_GetDevAttr(VI_DEV ViDev, ViDevAttrS *pstDevAttr) {
     if (pstDevCtx->bCreated != MPP_TRUE)
         return K1_VI_ERR_INVALID_PARAM;
 
+    if (pstDevCtx->stAttr.eWorkMode == VI_WORK_MODE_ISP_BYPASS) {
+        *pstDevAttr = pstDevCtx->stAttr;
+        return K1_VI_SUCCESS;
+    }
+
     s32Ret = ASR_VI_GetDevAttr((U32)ViDev, &stAsrDevAttr);
     if (s32Ret != SUCCESS)
         return s32Ret;
@@ -498,7 +504,10 @@ S32 K1_VI_DisableDev(VI_DEV ViDev) {
         return K1_VI_ERR_INVALID_PARAM;
 
     if (pstDevCtx->stAttr.eWorkMode == VI_WORK_MODE_ISP_BYPASS) {
-        (void)ASR_CCIC_DisableDev((U32)ViDev);
+        S32 s32SensorId = K1_VI_GetSensorId(ViDev);
+        if (s32SensorId < 0)
+            return s32SensorId;
+        (void)ASR_CCIC_DisableDev((U32)s32SensorId);
     } else {
         s32Ret = ASR_VI_DisableDev((U32)ViDev);
         if (s32Ret != SUCCESS)
@@ -679,7 +688,9 @@ S32 K1_VI_GetChnAttr(VI_DEV ViDev, VI_CHN ViChn, ViChnAttrS *pstChnAttr) {
     if (pstChnCtx->bCreated != MPP_TRUE)
         return K1_VI_ERR_INVALID_PARAM;
 
-    if (pstChnCtx->bIsVirtual == MPP_TRUE) {
+    /* A bypass channel is configured in CCIC, not in ASR VI. */
+    if (pstChnCtx->bIsVirtual == MPP_TRUE ||
+        g_stK1ViCtx.astDevCtx[ViDev].stAttr.eWorkMode == VI_WORK_MODE_ISP_BYPASS) {
         memcpy(pstChnAttr, &pstChnCtx->stAttr, sizeof(*pstChnAttr));
         return K1_VI_SUCCESS;
     }

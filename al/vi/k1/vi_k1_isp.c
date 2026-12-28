@@ -329,6 +329,7 @@ S32 K1_VI_InitIsp(K1_VI_CHN_CTX_S *pstChnCtx) {
     K1_VI_DEV_CTX_S *pstDevCtx = NULL;
     ViDevAttrS *pstDevAttr = NULL;
     ViRawType eRawType;
+    S32 s32SensorId;
     S32 s32Ret = 0;
 
     if (pstChnCtx == NULL)
@@ -336,6 +337,10 @@ S32 K1_VI_InitIsp(K1_VI_CHN_CTX_S *pstChnCtx) {
 
     if (pstChnCtx->bIspInit == MPP_TRUE)
         return K1_VI_SUCCESS;
+
+    s32SensorId = K1_VI_GetSensorId(pstChnCtx->ViDev);
+    if (s32SensorId < 0)
+        return s32SensorId;
 
     pstDevCtx = &g_stK1ViCtx.astDevCtx[pstChnCtx->ViDev];
     if (pstDevCtx->bSensorInfoValid != MPP_TRUE || pstDevCtx->pstSensorCfg == NULL)
@@ -382,7 +387,7 @@ S32 K1_VI_InitIsp(K1_VI_CHN_CTX_S *pstChnCtx) {
         return s32Ret;
 
     memset(&stSensorAttr, 0, sizeof(stSensorAttr));
-    stSensorAttr.u32SensorId = (U32)pstChnCtx->ViDev;
+    stSensorAttr.u32SensorId = (U32)s32SensorId;
     s32Ret = ASR_ISP_RegSensorCallBack(pstChnCtx->u32IspPipeline, &stSensorAttr, &pstDevCtx->stSensorOps);
     // info("%s: ASR_ISP_RegSensorCallBack firmwareId %d, sensorId %d, ret = %d\n", __func__, pstChnCtx->u32IspPipeline,
     // stSensorAttr.u32SensorId, s32Ret);
@@ -529,6 +534,7 @@ fail_destruct:
 
 S32 K1_VI_DeInitIsp(K1_VI_CHN_CTX_S *pstChnCtx) {
     ISP_SENSOR_ATTR_S stSensorAttr;
+    S32 s32SensorId;
     S32 s32Ret = 0;
 
     if (pstChnCtx == NULL)
@@ -536,6 +542,10 @@ S32 K1_VI_DeInitIsp(K1_VI_CHN_CTX_S *pstChnCtx) {
 
     if (pstChnCtx->bIspInit != MPP_TRUE)
         return K1_VI_SUCCESS;
+
+    s32SensorId = K1_VI_GetSensorId(pstChnCtx->ViDev);
+    if (s32SensorId < 0)
+        return s32SensorId;
 
     if (pstChnCtx->bIspStreaming == MPP_TRUE) {
         s32Ret = K1_VI_StopIsp(pstChnCtx);
@@ -550,7 +560,7 @@ S32 K1_VI_DeInitIsp(K1_VI_CHN_CTX_S *pstChnCtx) {
     K1_VI_DestroyIspFrameInfoPool(pstChnCtx);
 
     memset(&stSensorAttr, 0, sizeof(stSensorAttr));
-    stSensorAttr.u32SensorId = (U32)pstChnCtx->ViDev;
+    stSensorAttr.u32SensorId = (U32)s32SensorId;
     (void)ASR_ISP_UnRegSensorCallBack(pstChnCtx->u32IspPipeline, &stSensorAttr);
 
     s32Ret = ASR_ISP_Destruct(pstChnCtx->u32IspPipeline);

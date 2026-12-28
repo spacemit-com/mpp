@@ -37,11 +37,15 @@ S32 K1_VI_CcicDeInit(VOID) {
 
 S32 K1_VI_CcicSetDevAttr(VI_DEV ViDev, const ViDevAttrS *pstDevAttr) {
     K1_ASR_CCIC_DEV_ATTR_S stCcicDevAttr;
+    S32 s32SensorId = K1_VI_GetSensorId(ViDev);
+
+    if (s32SensorId < 0)
+        return s32SensorId;
 
     if (K1_VI_ToAsrCcicDevAttr(ViDev, pstDevAttr, &stCcicDevAttr) != K1_VI_SUCCESS)
         return K1_VI_ERR_INVALID_PARAM;
 
-    return (ASR_CCIC_SetDevAttr((U32)ViDev, &stCcicDevAttr) == SUCCESS) ? K1_VI_SUCCESS : K1_VI_ERR_BUSY;
+    return (ASR_CCIC_SetDevAttr((U32)s32SensorId, &stCcicDevAttr) == SUCCESS) ? K1_VI_SUCCESS : K1_VI_ERR_BUSY;
 }
 
 S32 K1_VI_CcicSetChnAttr(VI_DEV ViDev, VI_CHN ViChn, const ViChnAttrS *pstChnAttr, U32 *pu32CcicChn) {
@@ -79,7 +83,11 @@ S32 K1_VI_CcicQueueBufNode(K1_VI_CHN_CTX_S *pstChnCtx, K1_VI_BUF_NODE_S *pstBufN
 }
 
 S32 K1_VI_StartCcicChnCtx(VI_DEV ViDev, VI_CHN ViChn, K1_VI_CHN_CTX_S *pstChnCtx) {
+    S32 s32SensorId = K1_VI_GetSensorId(ViDev);
     S32 s32Ret;
+
+    if (s32SensorId < 0)
+        return s32SensorId;
 
     if (pstChnCtx == NULL)
         return K1_VI_ERR_INVALID_PARAM;
@@ -92,7 +100,7 @@ S32 K1_VI_StartCcicChnCtx(VI_DEV ViDev, VI_CHN ViChn, K1_VI_CHN_CTX_S *pstChnCtx
         return s32Ret;
     }
 
-    s32Ret = ASR_CCIC_EnableDev((U32)ViDev);
+    s32Ret = ASR_CCIC_EnableDev((U32)s32SensorId);
     if (s32Ret != SUCCESS) {
         return s32Ret;
     }
@@ -103,21 +111,21 @@ S32 K1_VI_StartCcicChnCtx(VI_DEV ViDev, VI_CHN ViChn, K1_VI_CHN_CTX_S *pstChnCtx
             continue;
         s32Ret = K1_VI_CcicQueueBufNode(pstChnCtx, pstBufNode);
         if (s32Ret != K1_VI_SUCCESS) {
-            (void)ASR_CCIC_DisableDev((U32)ViDev);
+            (void)ASR_CCIC_DisableDev((U32)s32SensorId);
             return s32Ret;
         }
     }
 
     s32Ret = ASR_CCIC_EnableChn(pstChnCtx->u32AsrChn);
     if (s32Ret != SUCCESS) {
-        (void)ASR_CCIC_DisableDev((U32)ViDev);
+        (void)ASR_CCIC_DisableDev((U32)s32SensorId);
         return s32Ret;
     }
 
     s32Ret = K1_VI_StartSensor(ViDev);
     if (s32Ret != K1_VI_SUCCESS) {
         (void)ASR_CCIC_DisableChn(pstChnCtx->u32AsrChn);
-        (void)ASR_CCIC_DisableDev((U32)ViDev);
+        (void)ASR_CCIC_DisableDev((U32)s32SensorId);
         return s32Ret;
     }
 
@@ -130,9 +138,13 @@ S32 K1_VI_StopCcicChnCtx(VI_DEV ViDev, K1_VI_CHN_CTX_S *pstChnCtx, BOOL bDestroy
         return K1_VI_ERR_INVALID_PARAM;
 
     if (pstChnCtx->bEnabled == MPP_TRUE) {
+        S32 s32SensorId = K1_VI_GetSensorId(ViDev);
+        if (s32SensorId < 0)
+            return s32SensorId;
+
         (void)ASR_CCIC_DisableChn(pstChnCtx->u32AsrChn);
         (void)K1_VI_StopSensor(ViDev);
-        (void)ASR_CCIC_DisableDev((U32)ViDev);
+        (void)ASR_CCIC_DisableDev((U32)s32SensorId);
     }
 
     if (bDestroyPool == MPP_TRUE)
