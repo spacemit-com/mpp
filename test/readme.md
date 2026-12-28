@@ -5,6 +5,39 @@ cmake --build build --target build_ros2_examples
 * `./test_rtsp_pull rtsp://<ip>:<port>/<path>`: verify RTSP pull with DEMUX
 * `bash scripts/run_rtsp_pull_on_board.sh --host <board_ip> --rtsp-url rtsp://<ip>:<port>/<path>`: build, upload, and run board-side verification
 
+## Media adapters
+
+Build with the default DEMUX options and Python 3, ffmpeg and ffprobe on the
+test host. Run the following after configuring the TS fixture below.
+
+```sh
+cmake --build build --parallel 4
+ctest --test-dir build -R '^test_(media_|demux_mkv|ts_|mp4_|mux_)' --output-on-failure
+```
+
+The file tests verify MJPEG sample allocation, video hashes, seeking, and
+fragment boundaries. Network tests use loopback listeners for RTSP over TCP
+and UDP, RTMP publish and play, HTTP-FLV and HLS. Test media are generated
+locally. Set TMPDIR inside the build directory to keep temporary fixtures there.
+
+## MPEG-TS integration
+
+The default TS round trip generates H.264, H.265, AAC and multi-program
+fixtures with FFmpeg. To also replay the media-server reference sample,
+point CMake at the file from ireader/media-server commit
+`404cab74825388fa7e6c473102fb74d3bc7cbf76`.
+
+```bash
+cmake -S . -B build -DBUILD_TESTS=ON \
+    -DMPP_TS_UPSTREAM_SAMPLE=/path/to/media-server/libmpeg/test/fileSequence0.ts
+cmake --build build --target test_ts_roundtrip
+ctest --test-dir build -R '^test_ts_(roundtrip|upstream)$' -V
+```
+
+`test_ts_upstream` compares MPP Annex-B output with the digest from
+`mpeg-ts-dec-test.cpp`. It also checks the video-only TS remux against
+the source packet timestamps, keyframes and decoded frame hashes.
+
 ## Packed RGB encoder regression (no hardware)
 
 ```bash

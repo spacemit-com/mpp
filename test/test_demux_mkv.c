@@ -5,11 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <libavutil/mem.h>
-#include <libavutil/sha.h>
-
 #include "demux.h"
-#include "container/mkv/mkv_demuxer.h"
+#include "adapter/mkv_demuxer.h"
 
 #define CHECK(x)                                                                                             \
     do {                                                                                                     \
@@ -58,33 +55,27 @@ int main(int argc, char **argv) {
     FILE *ledger = fopen(argv[2], "w");
     FILE *dump = argc >= 4 ? fopen(argv[3], "wb") : NULL;
     CHECK(ledger != NULL && (argc < 4 || dump != NULL));
-    struct AVSHA *sha = av_sha_alloc();
-    CHECK(sha != NULL);
     unsigned count = 0;
     S32 ret;
     U64 first_pts = 0;
     U32 first_size = 0;
-    U8 first_hash[32];
-    fprintf(ledger, "index,pts_us,size,keyframe,sha256\n");
+    U8 *first_data = NULL;
+    fprintf(ledger, "index,pts_us,size,keyframe\n");
     while ((ret = Demux_ReadPacket(ctx, &packet)) == ERR_DEMUX_OK) {
-        U8 hash[32];
         CHECK(packet.pu8Data != NULL && packet.u32Size > 0);
         if (Demux_DetectProtocol(argv[1]) == DEMUX_PROTO_FILE_MKV) {
             CHECK(packet.eCodecType == info.eCodecType);
         }
-        CHECK_EQ(av_sha_init(sha, 256), 0);
-        av_sha_update(sha, packet.pu8Data, packet.u32Size);
-        av_sha_final(sha, hash);
         if (count == 0) {
             first_pts = packet.u64PTS;
             first_size = packet.u32Size;
-            memcpy(first_hash, hash, sizeof(hash));
+            first_data = malloc(first_size);
+            CHECK(first_data);
+            memcpy(first_data, packet.pu8Data, first_size);
         }
-        fprintf(ledger, "%u,%" PRIu64 ",%u,%d,", count, (uint64_t)packet.u64PTS, packet.u32Size,
+        fprintf(ledger, "%u,%" PRIu64 ",%u,%d", count, (uint64_t)packet.u64PTS, packet.u32Size,
                 packet.bKeyFrame);
-        for (unsigned i = 0; i < sizeof(hash); ++i) {
-            fprintf(ledger, "%02x", hash[i]);
-        }
+
         fprintf(ledger, "\n");
         if (dump) {
             CHECK(fwrite(packet.pu8Data, 1, packet.u32Size, dump) == packet.u32Size);
@@ -99,11 +90,7 @@ int main(int argc, char **argv) {
     CHECK(packet.u64PTS <= first_pts);
     if (argc != 5) {
         CHECK(packet.u64PTS == first_pts && packet.u32Size == first_size);
-        U8 hash[32];
-        CHECK_EQ(av_sha_init(sha, 256), 0);
-        av_sha_update(sha, packet.pu8Data, packet.u32Size);
-        av_sha_final(sha, hash);
-        CHECK_EQ(memcmp(hash, first_hash, sizeof(hash)), 0);
+        CHECK_EQ(memcmp(packet.pu8Data, first_data, first_size), 0);
     }
     if (Demux_DetectProtocol(argv[1]) == DEMUX_PROTO_FILE_MKV) {
         Demux_Close(ctx);
@@ -112,7 +99,7 @@ int main(int argc, char **argv) {
         CHECK(Demux_ReadPacket(ctx, &packet) == ERR_DEMUX_OK);
     }
     Demux_Destroy(ctx);
-    av_free(sha);
+    free(first_data);
     CHECK_EQ(fclose(ledger), 0);
     if (dump) {
         CHECK_EQ(fclose(dump), 0);

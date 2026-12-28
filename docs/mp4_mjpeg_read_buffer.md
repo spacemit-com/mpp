@@ -10,8 +10,7 @@ sample-table entries with `ERR_DEMUX_UNSUPPORTED`; an allocation failure
 returns `ERR_DEMUX_NOMEM` without losing the previous buffer or advancing the
 sample index. This is ordinary heap memory, not a CMA/DMA-BUF allocation.
 Packet storage remains demuxer-owned and must not be retained across another
-read or close. The fixed H.264/H.265 Annex-B output buffer is not enlarged;
-oversized non-JPEG samples are explicitly rejected.
+read or close. The H.264 and H.265 Annex-B output buffer also grows on demand.
 
 ## Scope
 
@@ -37,20 +36,11 @@ The test includes the reader implementation to inspect allocation reuse and
 inject allocation failures, following the existing isolated SYS/VDEC test
 pattern. It builds its own sample data, without codecs, devices or downloads.
 
-Run these commands from the MPP repository root. For a standalone host
-sanitizer check:
-
-```sh
-cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-parameter -Werror \
-  -g -fsanitize=address,undefined -Iinclude test/test_mp4_read_buffer.c \
-  -o /tmp/test_mp4_read_buffer
-ASAN_OPTIONS=detect_leaks=1 /tmp/test_mp4_read_buffer
-```
-
-Only `-Iinclude` is required for this standalone test: its relative include
-loads `mpi/demux/container/mp4/mp4_demuxer.c`, whose quoted
-`#include "mp4_demuxer.h"` is resolved beside that C file by the compiler.
-The test does not require an installed MPP library or generated headers.
+The test builds a real MP4 sample table using libmov. It includes the
+MPP adapter and its shared sample allocator for fault injection, and
+links the media-server libraries through CMake. Use a separate build
+directory and configure `-DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"`
+to run the same test under sanitizers.
 
 Coverage includes the exact 512 KiB boundary, 512 KiB + 1 byte, 649,848 and
 1,114,788 byte samples, byte-for-byte contents, dimensions/PTS, seek, reuse

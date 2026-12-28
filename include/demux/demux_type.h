@@ -52,6 +52,7 @@ typedef enum _DemuxCodecType {
     DEMUX_CODEC_H265,
     DEMUX_CODEC_MJPEG,
     DEMUX_CODEC_AAC,
+    DEMUX_CODEC_MPEG4, /* MPEG-4 Part 2 Visual */
     DEMUX_CODEC_UNKNOWN
 } DemuxCodecType;
 
@@ -68,7 +69,7 @@ typedef struct _DemuxStreamInfo {
 } DemuxStreamInfo;
 
 /**
- * @brief 解封装输出的编码包（Annex-B 格式）
+ * @brief 解封装输出的编码包（H.264/H.265 为 Annex-B，MPEG-4 Part 2 为原始视频流）
  *        数据指针仅在回调期间有效
  */
 typedef struct _DemuxPacket {
